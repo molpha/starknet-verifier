@@ -2,8 +2,8 @@
 # Deploy the Molpha Verifier contract to Starknet Sepolia testnet.
 #
 # Prerequisites:
-#   - scarb 2.18+
-#   - starknet-foundry 0.61+ (sncast)
+#   - scarb 2.22+ (Sierra 1.10.0 required by Sepolia)
+#   - starknet-foundry 0.64+ (sncast)
 #   - A funded Sepolia account imported into sncast
 #
 # Setup (once):
@@ -42,13 +42,28 @@ SNCAST_PROFILE="${SNCAST_PROFILE:-testnet}"
 DRY_RUN="${DRY_RUN:-0}"
 
 if ! command -v sncast >/dev/null 2>&1; then
-  echo "error: sncast not found. Install starknet-foundry 0.61+:" >&2
+  echo "error: sncast not found. Install starknet-foundry 0.64+:" >&2
   echo "  curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh" >&2
   exit 1
 fi
 
 if ! command -v scarb >/dev/null 2>&1; then
   echo "error: scarb not found." >&2
+  exit 1
+fi
+
+# Sepolia accepts only Sierra 1.10.0 (Cairo/Scarb 2.22). A stale scarb on
+# PATH (e.g. ~/.local/bin from an older install.sh) produces Sierra 1.8.0 and
+# the RPC rejects the declare.
+SCARB_VERSION_LINE="$(scarb --version | head -n1)"
+SIERRA_VERSION_LINE="$(scarb --version | grep -E '^sierra:' || true)"
+if [[ "$SIERRA_VERSION_LINE" != *"1.10.0"* ]]; then
+  echo "error: Sepolia requires Sierra 1.10.0 (Scarb 2.22+)." >&2
+  echo "  found: $SCARB_VERSION_LINE" >&2
+  echo "  $SIERRA_VERSION_LINE" >&2
+  echo "  which scarb: $(command -v scarb)" >&2
+  echo "  Fix: asdf install scarb 2.22.0 && ensure asdf shims precede ~/.local/bin," >&2
+  echo "  or reinstall: curl -LsSf https://docs.swmansion.com/scarb/install.sh | sh -s -- -v 2.22.0" >&2
   exit 1
 fi
 

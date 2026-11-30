@@ -198,7 +198,7 @@ node scripts/gen_fixtures.mjs
 
 Benchmarks
 
-L2 gas measured with snforge 0.61 (`snforge test benchmarks --gas-report`).
+L2 gas measured with snforge 0.64 (`snforge test benchmarks --gas-report`).
 
 Baseline fixture: 12 nodes, signatures_required=5, 7 signers in bitmap. Committee selection is no longer part of `verify`, so the figures below are measured without it; the previous figures (selection enforced) were verify 25.07M, add_node (12th) 26.94M, remove_node 7.54M.
 
