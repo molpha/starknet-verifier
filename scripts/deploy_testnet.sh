@@ -23,7 +23,8 @@
 #   STARKNET_RPC_URL  (required) Starknet RPC endpoint (never commit API keys)
 #   SNCAST_PROFILE    (optional) snfoundry profile, default testnet
 #   SNCAST_ACCOUNT    (optional) account name, overrides snfoundry.toml
-#   DRY_RUN           (optional) set to 1 to estimate the declare fee without sending txs
+#   DRY_RUN           (optional) set to 1 to estimate fees without sending txs: the
+#                     declare fee if the class is new, else the deploy fee
 #   DEPLOY_SALT       (optional) felt salt for deterministic address (uses --unique if unset)
 
 set -euo pipefail
@@ -54,8 +55,8 @@ fi
 
 # Sepolia RPC nodes (spec 0.10.3) fail fee estimation for Sierra 1.10.0 classes
 # (Scarb 2.22) with JSON-RPC -32603 "Internal error"; Sierra 1.8.0 (Scarb 2.18)
-# declares fine. sncast builds with whichever scarb is first on PATH, so a newer
-# scarb in ~/.local/bin shadows the asdf pin in .tool-versions.
+# declares fine. sncast builds with whichever scarb is first on PATH, so check
+# the Sierra version of that binary (an old ~/.local/bin install often wins).
 SCARB_VERSION_LINE="$(scarb --version | head -n1)"
 SIERRA_VERSION_LINE="$(scarb --version | grep -E '^sierra:' || true)"
 if [[ "$SIERRA_VERSION_LINE" != *"1.8.0"* ]]; then
@@ -95,32 +96,58 @@ echo "==> Building Verifier (release)..."
 cd "$ROOT_DIR"
 scarb --profile release build --package verifier
 
+if [[ -n "${DEPLOY_SALT:-}" ]]; then
+  SALT_ARGS=(--salt "$DEPLOY_SALT")
+else
+  SALT_ARGS=(--unique)
+fi
+
 DEPLOY_ARGS=(
   deploy
   --url "$STARKNET_RPC_URL"
   --package verifier
   --contract-name Verifier
   --constructor-calldata "$PROTOCOL_ADMIN"
+  "${SALT_ARGS[@]}"
 )
-
-if [[ -n "${DEPLOY_SALT:-}" ]]; then
-  DEPLOY_ARGS+=(--salt "$DEPLOY_SALT")
-else
-  DEPLOY_ARGS+=(--unique)
-fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   # `sncast deploy --dry-run` panics in sncast 0.65 when it has to declare the
-  # class first, and the deploy itself cannot be estimated before the class is
-  # declared. Estimate the declare only.
-  DEPLOY_ARGS=(
-    declare
-    --url "$STARKNET_RPC_URL"
-    --package verifier
-    --contract-name Verifier
-    --dry-run
-  )
-  echo "==> Dry run: estimating the Verifier declare fee on Sepolia (deploy fee not included)..."
+  # class first, and the deploy cannot be estimated before the class exists.
+  # So: if the class is not on Sepolia yet, estimate the declare only; if it is
+  # (a declare estimate would be rejected), estimate the deploy by class hash.
+  CLASS_HASH="$(sncast utils class-hash --package verifier --contract-name Verifier \
+    | sed -nE 's/^Class Hash: *(0x[0-9a-fA-F]+).*/\1/p')"
+  if [[ -z "$CLASS_HASH" ]]; then
+    echo "error: could not compute the Verifier class hash." >&2
+    exit 1
+  fi
+  GET_CLASS_RESPONSE="$(curl -sS -X POST "$STARKNET_RPC_URL" \
+    -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"starknet_getClass\",\"params\":[\"latest\",\"$CLASS_HASH\"]}")"
+  if [[ "$GET_CLASS_RESPONSE" == *'"result"'* ]]; then
+    DEPLOY_ARGS=(
+      deploy
+      --url "$STARKNET_RPC_URL"
+      --class-hash "$CLASS_HASH"
+      --constructor-calldata "$PROTOCOL_ADMIN"
+      "${SALT_ARGS[@]}"
+      --dry-run
+    )
+    echo "==> Dry run: class $CLASS_HASH is already declared; estimating the deploy fee on Sepolia..."
+  elif [[ "$GET_CLASS_RESPONSE" == *'"code":28'* ]]; then
+    DEPLOY_ARGS=(
+      declare
+      --url "$STARKNET_RPC_URL"
+      --package verifier
+      --contract-name Verifier
+      --dry-run
+    )
+    echo "==> Dry run: class $CLASS_HASH is not declared; estimating the declare fee on Sepolia (deploy fee not included)..."
+  else
+    echo "error: could not check whether class $CLASS_HASH is declared (unexpected RPC response)." >&2
+    exit 1
+  fi
 else
   echo "==> Declaring and deploying Verifier to Sepolia..."
   echo "    protocol_admin:    $PROTOCOL_ADMIN"
