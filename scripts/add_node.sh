@@ -5,7 +5,7 @@
 # add_node as the protocol admin.
 #
 # Prerequisites:
-#   - starknet-foundry 0.61+ (sncast)
+#   - starknet-foundry 0.64+ (sncast)
 #   - node.js 18+ and `npm install` in scripts/
 #   - sncast account configured (must be protocol_admin)
 #
@@ -43,7 +43,7 @@ SNCAST_PROFILE="${SNCAST_PROFILE:-testnet}"
 DRY_RUN="${DRY_RUN:-0}"
 
 if ! command -v sncast >/dev/null 2>&1; then
-  echo "error: sncast not found. Install starknet-foundry 0.61+." >&2
+  echo "error: sncast not found. Install starknet-foundry 0.64+." >&2
   exit 1
 fi
 
