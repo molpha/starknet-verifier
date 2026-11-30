@@ -2,8 +2,8 @@
 # Deploy the Molpha Verifier contract to Starknet Sepolia testnet.
 #
 # Prerequisites:
-#   - scarb 2.22+ (Sierra 1.10.0 required by Sepolia)
-#   - starknet-foundry 0.64+ (sncast)
+#   - scarb 2.18 (Sierra 1.8.0; Sepolia currently fails on Sierra 1.10.0)
+#   - starknet-foundry 0.64+ (sncast); tested with 0.65
 #   - A funded Sepolia account imported into sncast
 #
 # Setup (once):
@@ -23,7 +23,7 @@
 #   STARKNET_RPC_URL  (required) Starknet RPC endpoint (never commit API keys)
 #   SNCAST_PROFILE    (optional) snfoundry profile, default testnet
 #   SNCAST_ACCOUNT    (optional) account name, overrides snfoundry.toml
-#   DRY_RUN           (optional) set to 1 to estimate fees without sending txs
+#   DRY_RUN           (optional) set to 1 to estimate the declare fee without sending txs
 #   DEPLOY_SALT       (optional) felt salt for deterministic address (uses --unique if unset)
 
 set -euo pipefail
@@ -52,18 +52,19 @@ if ! command -v scarb >/dev/null 2>&1; then
   exit 1
 fi
 
-# Sepolia accepts only Sierra 1.10.0 (Cairo/Scarb 2.22). A stale scarb on
-# PATH (e.g. ~/.local/bin from an older install.sh) produces Sierra 1.8.0 and
-# the RPC rejects the declare.
+# Sepolia RPC nodes (spec 0.10.3) fail fee estimation for Sierra 1.10.0 classes
+# (Scarb 2.22) with JSON-RPC -32603 "Internal error"; Sierra 1.8.0 (Scarb 2.18)
+# declares fine. sncast builds with whichever scarb is first on PATH, so a newer
+# scarb in ~/.local/bin shadows the asdf pin in .tool-versions.
 SCARB_VERSION_LINE="$(scarb --version | head -n1)"
 SIERRA_VERSION_LINE="$(scarb --version | grep -E '^sierra:' || true)"
-if [[ "$SIERRA_VERSION_LINE" != *"1.10.0"* ]]; then
-  echo "error: Sepolia requires Sierra 1.10.0 (Scarb 2.22+)." >&2
+if [[ "$SIERRA_VERSION_LINE" != *"1.8.0"* ]]; then
+  echo "error: deploy needs Sierra 1.8.0 (Scarb 2.18); Sepolia fails on newer Sierra." >&2
   echo "  found: $SCARB_VERSION_LINE" >&2
   echo "  $SIERRA_VERSION_LINE" >&2
   echo "  which scarb: $(command -v scarb)" >&2
-  echo "  Fix: asdf install scarb 2.22.0 && ensure asdf shims precede ~/.local/bin," >&2
-  echo "  or reinstall: curl -LsSf https://docs.swmansion.com/scarb/install.sh | sh -s -- -v 2.22.0" >&2
+  echo "  Fix: asdf install scarb 2.18.0, then put it first on PATH, e.g." >&2
+  echo "    export PATH=\"\$HOME/.asdf/installs/scarb/2.18.0/bin:\$PATH\"" >&2
   exit 1
 fi
 
@@ -109,8 +110,17 @@ else
 fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  DEPLOY_ARGS+=(--dry-run)
-  echo "==> Dry run: estimating declare + deploy fees on Sepolia..."
+  # `sncast deploy --dry-run` panics in sncast 0.65 when it has to declare the
+  # class first, and the deploy itself cannot be estimated before the class is
+  # declared. Estimate the declare only.
+  DEPLOY_ARGS=(
+    declare
+    --url "$STARKNET_RPC_URL"
+    --package verifier
+    --contract-name Verifier
+    --dry-run
+  )
+  echo "==> Dry run: estimating the Verifier declare fee on Sepolia (deploy fee not included)..."
 else
   echo "==> Declaring and deploying Verifier to Sepolia..."
   echo "    protocol_admin:    $PROTOCOL_ADMIN"
