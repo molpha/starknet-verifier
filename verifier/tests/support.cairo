@@ -10,7 +10,7 @@ use starknet::ContractAddress;
 use verifier::byte_utils::{
     append_u256_be, append_u32_be, append_u64_be, append_u8_be, keccak_bytes,
 };
-use verifier::constants::{CURVE_ORDER_Q, MESSAGE_PREFIX, POP_DOMAIN};
+use verifier::constants::{CURVE_ORDER_Q, MESSAGE_PREFIX, POP_DOMAIN, PROVIDER_POP_DOMAIN};
 use verifier::interface::{
     Attestation, AttestationPayload, IVerifierDispatcher, IVerifierDispatcherTrait, SchnorrProof,
     SchnorrSignature,
@@ -72,6 +72,16 @@ pub fn pop_digest(contract: ContractAddress, comp: @ByteArray) -> u256 {
     keccak_bytes(@buf)
 }
 
+/// Provider PoP digest: keccak256("MOLPHA_PROVIDER_POP_V1" ‖ contractAddress(32) ‖ compressed).
+pub fn provider_pop_digest(contract: ContractAddress, comp: @ByteArray) -> u256 {
+    let mut buf: ByteArray = "";
+    append_u256_be(ref buf, PROVIDER_POP_DOMAIN());
+    let addr_felt: felt252 = contract.into();
+    append_u256_be(ref buf, addr_felt.into());
+    buf.append(comp);
+    keccak_bytes(@buf)
+}
+
 /// Produces a Schnorr signature `(s, R)` for `(px, py)` / `sk` over `message`.
 pub fn sign(px: u256, py: u256, sk: u256, message: u256) -> SchnorrProof {
     let q = CURVE_ORDER_Q();
@@ -113,6 +123,48 @@ pub fn synthetic_node(index: u32) -> (ByteArray, u256) {
         3
     };
     (compressed(prefix, px), sk)
+}
+
+/// Deterministic provider key for provider slot `slot`. `signed_attestation` signs a provider
+/// bit `64 + p` with this key, so a test that registers a different key in a slot signs for it
+/// by hand.
+pub fn provider_key(slot: u32) -> (ByteArray, u256) {
+    let mut buf: ByteArray = "MOLPHA_TEST_PROVIDER";
+    append_u32_be(ref buf, slot);
+    let q = CURVE_ORDER_Q();
+    let sk = (keccak_bytes(@buf) % (q - 1)) + 1;
+    let (px, py) = ec::coords(ec::mul(ec::generator(), sk));
+    let prefix: u8 = if py.low % 2 == 0 {
+        2
+    } else {
+        3
+    };
+    (compressed(prefix, px), sk)
+}
+
+/// Registration calldata and identity for `provider_key(slot)`, with a provider-domain PoP.
+pub fn provider_registration(
+    dispatcher: IVerifierDispatcher, slot: u32,
+) -> (ByteArray, SchnorrProof, felt252) {
+    let (comp, sk) = provider_key(slot);
+    let (px, py) = ec::decompress(@comp);
+    let pop = sign(px, py, sk, provider_pop_digest(dispatcher.contract_address, @comp));
+    (comp, pop, ec::point_eth_address(px, py))
+}
+
+/// Registers `provider_key(slot)` in provider slot `slot` under `id`; returns the key address.
+pub fn register_provider(dispatcher: IVerifierDispatcher, slot: u32, id: u32) -> felt252 {
+    let (comp, pop, key) = provider_registration(dispatcher, slot);
+    start_cheat_caller_address(dispatcher.contract_address, ADMIN());
+    dispatcher.add_provider(slot, comp, pop, id);
+    stop_cheat_caller_address(dispatcher.contract_address);
+    key
+}
+
+pub fn remove_provider_as_admin(dispatcher: IVerifierDispatcher, slot: u32) {
+    start_cheat_caller_address(dispatcher.contract_address, ADMIN());
+    dispatcher.remove_provider(slot);
+    stop_cheat_caller_address(dispatcher.contract_address);
 }
 
 /// Registers `count` nodes: EVM fixture keys first, then deterministic synthetics.
@@ -177,7 +229,8 @@ pub fn bench_verify_config(signer_count: u32) -> (u32, u8) {
     (node_count, required.try_into().unwrap())
 }
 
-/// A valid attestation over `payload` signed by exactly the fixture nodes in `signers_bitmap`.
+/// A valid attestation over `payload` signed by exactly the keys in `signers_bitmap`: fixture
+/// node `i` for a node bit `i < 12`, and `provider_key(p)` for a provider bit `64 + p`.
 ///
 /// The aggregate secret is the sum of the signers' secrets and the aggregate key the sum of their
 /// keys, which is what the verifier reconstructs from the registry. Any subset of the twelve
@@ -206,6 +259,28 @@ pub fn signed_attestation(payload: AttestationPayload, signers_bitmap: u256) -> 
             }
         }
         i += 1;
+    }
+
+    // Provider bits 64..255, lowest first.
+    let mut providers: u256 = signers_bitmap / bitmap::two_pow(64);
+    let mut p: u32 = 0;
+    while providers != 0 {
+        if providers % 2 == 1 {
+            let (comp, sk) = provider_key(p);
+            let (px, py) = ec::decompress(@comp);
+            sk_sum = addmod(sk_sum, sk, q);
+            if have {
+                let (nx, ny) = ec::add_coords(ax, ay, px, py);
+                ax = nx;
+                ay = ny;
+            } else {
+                ax = px;
+                ay = py;
+                have = true;
+            }
+        }
+        providers = providers / 2;
+        p += 1;
     }
 
     let mut buf: ByteArray = "";

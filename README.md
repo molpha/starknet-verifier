@@ -101,8 +101,12 @@ message = keccak256(
 )                                   = 141 bytes
 
 `chainId` is deliberately absent: one signing ceremony produces one payload that
-verifies everywhere. `signersBitmap` is 0-based — bit `i` is the `i`-th node
-registered in that registry version.
+verifies everywhere. `signersBitmap` is 0-based — bit `i` is key slot `i` of that
+registry version. Bits `0..63` are nodes and bit `64 + p` is provider slot `p`
+(slots `1..191`; 0 is reserved for the Molpha signer). A provider bit counts
+toward `signaturesRequired` like a node bit, at most one provider bit may be set
+(`R_BAD_QUORUM`), and `verify_provenance(attestation, max_age, provider_id)` ties
+that bit to a stable provider id (`R_PROVIDER_ABSENT`, `0xF4`, otherwise).
 
 ⸻
 
