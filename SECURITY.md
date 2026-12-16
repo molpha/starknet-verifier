@@ -2,7 +2,7 @@
 
 ## Status
 
-The Molpha Starknet Verifier is currently a **testnet implementation** developed for the Brebeneskul release.
+The Molpha Starknet Verifier is currently a **testnet implementation** deployed on Starknet Sepolia for the Dzembronia (A4) release.
 
 The contracts have **not** completed an independent security audit and should not be used to secure production assets.
 
@@ -51,7 +51,7 @@ We aim to:
 
 | Version | Supported |
 |---------|-----------|
-| Brebeneskul Testnet | ✅ |
+| Dzembronia (A4) testnet, `0x0134f5bf…b764b4` on Sepolia | ✅ |
 | Older commits | ❌ |
 
 ---
