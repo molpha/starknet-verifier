@@ -10,9 +10,10 @@ One signature. Every chain.
 
 Status
 
-Brebeneskul Testnet
+Dzembronia (A4) testnet
 
-This repository is under active development for the Brebeneskul testnet release.
+This repository is under active development. The current testnet release is Dzembronia (A4), live since
+2026-11-30.
 
 	
 Network	Starknet Sepolia
@@ -246,6 +247,15 @@ Deploy to Starknet Sepolia:
 
 ./scripts/deploy_testnet.sh
 
+Deployed verifiers:
+
+| Network | Address | Source |
+|---------|---------|--------|
+| Starknet Sepolia | `0x0134f5bf69aac953b62b3589f87f771c723f310c3c367af7cf1c86b048b764b4` | commit `2fd38d6`, the stable-slots verifier of Dzembronia (A4) |
+| Starknet Sepolia | `0x032b9f47f12189668b94a5d62fb7d60f968ed0dbaf22090649d1d7a91d79cc38` | earlier verifier, replaced; do not use |
+
+The node set of a deployed verifier is copied from the Solana registry by its admin; nothing syncs it.
+
 Register a node (derives the compressed key, builds the proof-of-possession, and
 invokes `add_node`):
 
@@ -257,7 +267,7 @@ Security
 
 This implementation has not been independently audited.
 
-It is intended for development, testing, and evaluation on the Brebeneskul testnet.
+It is intended for development, testing, and evaluation on testnets.
 
 Please report security vulnerabilities privately before public disclosure. See SECURITY.md.
 
