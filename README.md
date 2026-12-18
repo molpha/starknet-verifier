@@ -203,35 +203,50 @@ node scripts/gen_fixtures.mjs
 
 Benchmarks
 
-L2 gas measured with snforge 0.64 (`snforge test benchmarks --gas-report`).
+L2 gas measured with snforge 0.65 (each benchmark run alone: `snforge test verifier_tests::benchmarks::<name> --exact --gas-report`). snforge 0.65 reads about 0.6% higher than 0.64 on the same code, so compare figures only within one snforge version.
 
-Baseline fixture: 12 nodes, signatures_required=5, 7 signers in bitmap. Committee selection is no longer part of `verify`, so the figures below are measured without it; the previous figures (selection enforced) were verify 25.07M, add_node (12th) 26.94M, remove_node 7.54M.
+Baseline fixture: 12 nodes, signatures_required=5, 7 signers in bitmap. Committee selection is not part of `verify`.
 
 Operation	L2 gas
-verify (success)	~22,176,448
-verify (tampered)	~22,176,548
-add_node (first)	~23,441,056
-add_node (12th)	~27,356,106
-remove_node (slot 4 of 12)	~6,148,007
+verify (success)	~21,619,356
+verify (tampered)	~21,619,456
+add_node (first)	~22,381,492
+add_node (12th)	~27,345,702
+remove_node (slot 4 of 12)	~6,225,615
 
-`add_node` and `remove_node` each publish a new registry version and copy the previous key set forward, so their cost grows with registry size. That is the price of keeping every historical snapshot immutable. `add_node` also scans for the lowest free slot (one extra pair of reads per slot), which is where its small increase comes from.
+`add_node` and `remove_node` each publish a new registry version and copy the previous key set forward, so their cost grows with the table's length. That is the price of keeping every historical snapshot immutable. Holes are not copied (a new version's unwritten slots already read as holes), but every slot up to the end of the table is still read once.
 
 Verify cost vs signer count (18-node registry, signers are the lowest N live slots):
 
 Signers	L2 gas
-3	21,344,994
-5	21,745,016
-9	22,544,790
-12	23,144,688
-18	24,344,484
+3	20,703,902
+5	21,145,924
+9	22,029,698
+12	22,692,596
+18	24,018,392
 
 Cost grows with the signer count, because aggregation and Schnorr verification are all that is left.
+
+Provider signers (12 nodes, one provider with id 7; `bench_provider_*`):
+
+Operation	Provider slot 1	Provider slot 191
+verify, 5 nodes (reference)	21,146,674	21,146,674
+verify, 4 nodes + provider	21,173,233	21,174,033
+verify_provenance, 4 nodes + provider	21,603,438	21,604,968
+provider_id_at	—	512,805
+add_provider	27,097,002	27,096,912
+remove_provider	13,132,545	36,504,445
+add_node (12th, beside the provider)	31,161,532	43,063,132
+remove_node (slot 4, beside the provider)	9,921,275	21,822,875
+
+A provider round costs what a node round of the same size costs; the provider bit is found by its set bit, not by walking bits 64..255. A provider in slot `p` makes the key table `65 + p` slots long, and every later registry mutation reads that whole table, so assign provider slots from 1 upward.
 
 Re-run from `verifier/`:
 
 scarb run bench
 snforge test bench_gas_snapshot --gas-report
 snforge test bench_verify_signer_scaling --gas-report
+snforge test bench_provider --gas-report
 
 ⸻
 

@@ -37,6 +37,7 @@ pub mod Verifier {
         Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
         StoragePointerWriteAccess,
     };
+    use starknet::storage_access::StorePacking;
     use starknet::{ContractAddress, get_block_timestamp, get_caller_address, get_contract_address};
     use crate::byte_utils::{
         append_u256_be, append_u32_be, append_u64_be, append_u8_be, is_address_sized, keccak_bytes,
@@ -66,6 +67,27 @@ pub mod Verifier {
         pub activates_at: u64,
     }
 
+    /// A provider key's status (`NODE_NEVER` | `NODE_ACTIVE` | `NODE_RETIRED`) and its id, in
+    /// one storage entry. The id stays after removal: older versions still hold the key.
+    #[derive(Drop, Copy)]
+    struct ProviderRecord {
+        status: u8,
+        id: u32,
+    }
+
+    impl ProviderRecordPacking of StorePacking<ProviderRecord, u64> {
+        fn pack(value: ProviderRecord) -> u64 {
+            value.id.into() * 0x100 + value.status.into()
+        }
+
+        fn unpack(value: u64) -> ProviderRecord {
+            ProviderRecord {
+                status: (value % 0x100).try_into().unwrap(),
+                id: (value / 0x100).try_into().unwrap(),
+            }
+        }
+    }
+
     #[storage]
     struct Storage {
         protocol_admin: ContractAddress,
@@ -73,7 +95,9 @@ pub mod Verifier {
         registry_version: u32,
         // version -> immutable snapshot policy.
         registry_entries: Map<u32, RegistryEntry>,
-        // packed(version, index) -> affine x / y. Index 0 is the running aggregate.
+        // packed(version, index) -> affine x / y. Index 0 is the running aggregate. A stored
+        // key never has x = 0 (secp256k1 has no point with x = 0: 7 is not a square mod p, and
+        // every key passes `decompress`), so `key_x == 0` alone marks a hole.
         key_x: Map<felt252, u256>,
         key_y: Map<felt252, u256>,
         // node identity address -> 1-based slot in the current version
@@ -81,10 +105,8 @@ pub mod Verifier {
         node_indexes: Map<felt252, u32>,
         // node identity address -> NODE_NEVER | NODE_ACTIVE | NODE_RETIRED.
         node_status: Map<felt252, u8>,
-        // provider key address -> NODE_NEVER | NODE_ACTIVE | NODE_RETIRED.
-        provider_status: Map<felt252, u8>,
-        // provider key address -> id + 1, kept after removal (0 = never a provider).
-        provider_id_plus_one: Map<felt252, u64>,
+        // provider key address -> status and id (status NODE_NEVER = never a provider).
+        provider_records: Map<felt252, ProviderRecord>,
         // provider ids ever registered; ids are never reused.
         provider_id_used: Map<u32, bool>,
     }
@@ -320,7 +342,7 @@ pub mod Verifier {
             // a provider, never both.
             assert(
                 self.node_status.read(node) == NODE_NEVER
-                    && self.provider_status.read(node) == NODE_NEVER,
+                    && self.provider_records.read(node).status == NODE_NEVER,
                 'Node not eligible',
             );
 
@@ -343,7 +365,7 @@ pub mod Verifier {
             let (agg_x, agg_y) = self._aggregate_plus(version, px, py);
 
             let new_version = version + 1;
-            self._copy_nodes_forward(version, new_version, count);
+            self._copy_nodes_forward(version, new_version, count, 0);
             self.key_x.write(slot(new_version, 0), agg_x);
             self.key_y.write(slot(new_version, 0), agg_y);
             self.key_x.write(slot(new_version, new_slot), px);
@@ -410,7 +432,7 @@ pub mod Verifier {
             assert(key != 0, 'Zero address');
             assert(
                 self.node_status.read(key) == NODE_NEVER
-                    && self.provider_status.read(key) == NODE_NEVER,
+                    && self.provider_records.read(key).status == NODE_NEVER,
                 'Provider not eligible',
             );
             assert(!self.provider_id_used.read(id), 'Provider id taken');
@@ -418,11 +440,7 @@ pub mod Verifier {
             let version = self.registry_version.read();
             let count = self.registry_entries.read(version).node_count;
             if key_slot <= count {
-                assert(
-                    self.key_x.read(slot(version, key_slot)) == 0
-                        && self.key_y.read(slot(version, key_slot)) == 0,
-                    'Provider slot taken',
-                );
+                assert(self.key_x.read(slot(version, key_slot)) == 0, 'Provider slot taken');
             }
 
             self._verify_pop(px, py, @compressed_pubkey, PROVIDER_POP_DOMAIN(), pop);
@@ -437,13 +455,12 @@ pub mod Verifier {
             let (agg_x, agg_y) = self._aggregate_plus(version, px, py);
 
             let new_version = version + 1;
-            self._copy_nodes_forward(version, new_version, count);
+            self._copy_nodes_forward(version, new_version, count, 0);
             self.key_x.write(slot(new_version, 0), agg_x);
             self.key_y.write(slot(new_version, 0), agg_y);
             self.key_x.write(slot(new_version, key_slot), px);
             self.key_y.write(slot(new_version, key_slot), py);
-            self.provider_status.write(key, NODE_ACTIVE);
-            self.provider_id_plus_one.write(key, id.into() + 1);
+            self.provider_records.write(key, ProviderRecord { status: NODE_ACTIVE, id });
             self.provider_id_used.write(id, true);
 
             self._publish_registry_transition(version, new_count);
@@ -471,12 +488,12 @@ pub mod Verifier {
             let key = ec::point_eth_address(px, py);
 
             let new_count = self._publish_hole(version, count, key_slot, px, py);
-            self.provider_status.write(key, NODE_RETIRED);
+            let id = self.provider_records.read(key).id;
+            self.provider_records.write(key, ProviderRecord { status: NODE_RETIRED, id });
 
             self._publish_registry_transition(version, new_count);
 
             // The id stays with the key: older versions still hold it in their table.
-            let id: u32 = (self.provider_id_plus_one.read(key) - 1).try_into().unwrap();
             self
                 .emit(
                     Event::LogProviderRemoved(
@@ -519,15 +536,11 @@ pub mod Verifier {
         }
 
         fn get_provider_status(self: @ContractState, key: felt252) -> u8 {
-            self.provider_status.read(key)
+            self.provider_records.read(key).status
         }
 
         fn provider_id_of_key(self: @ContractState, key: felt252) -> (bool, u32) {
-            let stored = self.provider_id_plus_one.read(key);
-            if stored == 0 {
-                return (false, 0);
-            }
-            (true, (stored - 1).try_into().unwrap())
+            self._provider_id_of(key)
         }
 
         fn provider_id_at(
@@ -574,6 +587,11 @@ pub mod Verifier {
     /// `1..191`: slot 0 is reserved for the Molpha signer.
     fn provider_storage_index(provider_slot: u32) -> u32 {
         assert(provider_slot != 0 && provider_slot < PROVIDER_SLOTS, 'Invalid provider slot');
+        provider_index(provider_slot)
+    }
+
+    /// 1-based storage index of provider slot `provider_slot`, unchecked.
+    fn provider_index(provider_slot: u32) -> u32 {
         NODE_SLOTS + provider_slot + 1
     }
 
@@ -650,17 +668,26 @@ pub mod Verifier {
             let mut ok = true;
             let mut vacant = false;
             let mut acc: Option<Secp256k1Point> = Option::None;
-            acc = self._accumulate_word(version, signers_bitmap.low, 0, acc, ref ok, ref vacant);
-            acc = self._accumulate_word(version, signers_bitmap.high, 128, acc, ref ok, ref vacant);
+            // Node bits 0..63 are dense, so they are walked bit by bit. The provider bits
+            // 64..255 hold one set bit at most, so they are visited by set bit instead of
+            // walking up to 190 empty positions.
+            let low = signers_bitmap.low;
+            acc = self._accumulate_word(version, low % TWO_POW_64, 0, acc, ref ok, ref vacant);
+            acc = self
+                ._accumulate_set_bits(
+                    version, low / TWO_POW_64, NODE_SLOTS, acc, ref ok, ref vacant,
+                );
+            acc = self
+                ._accumulate_set_bits(version, signers_bitmap.high, 128, acc, ref ok, ref vacant);
             if !ok {
                 return (Option::None, vacant);
             }
             (acc, vacant)
         }
 
-        /// Adds every signer set in one 128-bit half of the bitmap into `acc`.
-        /// `base` is the bit offset of the half (0 for low, 128 for high); bit
-        /// `base + pos` is stored at index `base + pos + 1`.
+        /// Adds every signer set in `word` into `acc`, walking it bit by bit. `base` is
+        /// the bit offset of `word`'s bit 0; bit `base + pos` is stored at index
+        /// `base + pos + 1`.
         fn _accumulate_word(
             self: @ContractState,
             version: u32,
@@ -697,6 +724,34 @@ pub mod Verifier {
             acc
         }
 
+        /// `_accumulate_word` for a sparse word: each step takes the lowest set bit
+        /// (`word & (~word + 1)`) and finds its position by halving, so the cost follows the
+        /// number of set bits, not the position of the highest.
+        fn _accumulate_set_bits(
+            self: @ContractState,
+            version: u32,
+            mut word: u128,
+            base: u32,
+            mut acc: Option<Secp256k1Point>,
+            ref ok: bool,
+            ref vacant: bool,
+        ) -> Option<Secp256k1Point> {
+            while word != 0 {
+                let lowest = word & (~word + 1);
+                word -= lowest;
+                acc = self
+                    ._accumulate_word(
+                        version,
+                        1,
+                        base + bitmap::single_bit_index(lowest),
+                        acc,
+                        ref ok,
+                        ref vacant,
+                    );
+            }
+            acc
+        }
+
         /// The 1-based storage index of the lowest hole among the first `limit` slots, else
         /// `min(count, limit) + 1`: the slot after the last when the table is shorter than
         /// `limit`, or `limit + 1` (no room) when the first `limit` slots are all live.
@@ -710,8 +765,7 @@ pub mod Verifier {
             };
             let mut i: u32 = 1;
             while i <= end {
-                if self.key_x.read(slot(version, i)) == 0
-                    && self.key_y.read(slot(version, i)) == 0 {
+                if self.key_x.read(slot(version, i)) == 0 {
                     break;
                 }
                 i += 1;
@@ -749,17 +803,13 @@ pub mod Verifier {
                 ec::add_coords(cx, cy, px, neg_py)
             };
 
+            // The slot becomes a hole by not being copied; no other key moves.
             let new_version = version + 1;
-            self._copy_nodes_forward(version, new_version, count);
-
-            self.key_x.write(slot(new_version, key_slot), 0);
-            self.key_y.write(slot(new_version, key_slot), 0);
+            self._copy_nodes_forward(version, new_version, count, key_slot);
 
             // Trailing holes are trimmed so the table ends on a live key.
             let mut new_count = count;
-            while new_count != 0
-                && self.key_x.read(slot(new_version, new_count)) == 0
-                && self.key_y.read(slot(new_version, new_count)) == 0 {
+            while new_count != 0 && self.key_x.read(slot(new_version, new_count)) == 0 {
                 new_count -= 1;
             }
 
@@ -771,32 +821,47 @@ pub mod Verifier {
         /// The provider id of the key in provider slot `provider_slot` of `version`, or
         /// `(false, 0)` for a hole or a slot past the table (both read as the zero pair).
         fn _provider_id_in(self: @ContractState, version: u32, provider_slot: u32) -> (bool, u32) {
-            let index = NODE_SLOTS + provider_slot + 1;
+            let index = provider_index(provider_slot);
             let x = self.key_x.read(slot(version, index));
+            if x == 0 {
+                return (false, 0);
+            }
             let y = self.key_y.read(slot(version, index));
-            if x == 0 && y == 0 {
-                return (false, 0);
-            }
-            let stored = self.provider_id_plus_one.read(ec::point_eth_address(x, y));
-            if stored == 0 {
-                return (false, 0);
-            }
-            (true, (stored - 1).try_into().unwrap())
+            self._provider_id_of(ec::point_eth_address(x, y))
         }
 
-        /// Copies node entries `1..=count` from `from_version` to `to_version`,
-        /// preserving the immutability of historical snapshots.
+        /// `(true, id)` for a key ever registered as a provider, else `(false, 0)`.
+        fn _provider_id_of(self: @ContractState, key: felt252) -> (bool, u32) {
+            let record = self.provider_records.read(key);
+            if record.status == NODE_NEVER {
+                return (false, 0);
+            }
+            (true, record.id)
+        }
+
+        /// Copies the live keys of slots `1..=count` from `from_version` to `to_version`,
+        /// except storage index `skip` (0 = none), which is left a hole. Historical
+        /// snapshots stay immutable.
         ///
-        /// This is O(count) storage writes per mutation, where the EVM gets away
-        /// with a single SSTORE2 blob write. At 256 slots that is 512 writes
-        /// on an admin-only path — a known, accepted cost, not an oversight.
+        /// Holes are not written: `to_version` is new, and an unwritten entry already reads as
+        /// the zero pair. A slot is a hole exactly when its x is zero (see `key_x`). The reads stay
+        /// O(count) per mutation (one x read per slot, plus a y read per live key), where the EVM
+        /// writes one SSTORE2 blob: with a provider in slot 191 that is 256 slots on an admin-only
+        /// path, a known cost of the fixed bit-to-slot layout.
         fn _copy_nodes_forward(
-            ref self: ContractState, from_version: u32, to_version: u32, count: u32,
+            ref self: ContractState, from_version: u32, to_version: u32, count: u32, skip: u32,
         ) {
             let mut i: u32 = 1;
             while i <= count {
-                self.key_x.write(slot(to_version, i), self.key_x.read(slot(from_version, i)));
-                self.key_y.write(slot(to_version, i), self.key_y.read(slot(from_version, i)));
+                if i != skip {
+                    let x = self.key_x.read(slot(from_version, i));
+                    if x != 0 {
+                        self.key_x.write(slot(to_version, i), x);
+                        self
+                            .key_y
+                            .write(slot(to_version, i), self.key_y.read(slot(from_version, i)));
+                    }
+                }
                 i += 1;
             }
         }

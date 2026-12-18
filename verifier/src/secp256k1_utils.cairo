@@ -3,10 +3,11 @@
 //! (point decompression, negation, and the Ethereum-address derivation used as
 //! a node identity and as the Schnorr commitment comparison).
 
+use core::integer::u128_byte_reverse;
+use core::keccak::keccak_u256s_be_inputs;
 use starknet::SyscallResultTrait;
 use starknet::secp256_trait::{Secp256PointTrait, Secp256Trait};
 use starknet::secp256k1::Secp256k1Point;
-use crate::byte_utils::{append_u256_be, keccak_bytes};
 use crate::constants::{ADDRESS_MASK, FIELD_P};
 
 /// Constructs a curve point from affine coordinates; `None` if not on-curve.
@@ -48,11 +49,13 @@ pub fn negate(p: Secp256k1Point) -> Secp256k1Point {
 
 /// Ethereum address of a public key: low 160 bits of
 /// `keccak256(x_be32 ‖ y_be32)`. Matches `LibSecp256k1.toAddress`.
+///
+/// The two words are hashed as big-endian u256 inputs directly, rather than through a
+/// `ByteArray`; the digest comes back little-endian and is byte-reversed like `keccak_bytes`.
 pub fn point_eth_address(x: u256, y: u256) -> felt252 {
-    let mut buf: ByteArray = "";
-    append_u256_be(ref buf, x);
-    append_u256_be(ref buf, y);
-    let masked = keccak_bytes(@buf) & ADDRESS_MASK();
+    let le = keccak_u256s_be_inputs(array![x, y].span());
+    let digest = u256 { high: u128_byte_reverse(le.low), low: u128_byte_reverse(le.high) };
+    let masked = digest & ADDRESS_MASK();
     masked.try_into().unwrap()
 }
 

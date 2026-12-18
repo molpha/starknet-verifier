@@ -143,13 +143,15 @@ scarb run bench
 snforge test bench_gas_snapshot --gas-report
 # verify cost vs signer count (3 / 5 / 9 / 12 / 18):
 snforge test bench_verify_signer_scaling --gas-report
-# per-scenario breakdown:
-snforge test benchmarks --gas-report
+# provider signers (registry ops beside a provider in slot 1 / 191, provider rounds):
+snforge test bench_provider --gas-report
+# one scenario alone (a shared run mixes setup calls into min / max):
+snforge test verifier_tests::benchmarks::bench_remove_node --exact --gas-report
 ```
 
 Add `--trace-components gas` to see per-test call traces. Current numbers live
 in the repo README, so there is one place to update when they move.
 
-Requires Scarb 2.18 and `snforge` 0.64. Stay on Scarb 2.18 (Sierra 1.8.0) for
+Requires Scarb 2.18 and `snforge` 0.64 (the README figures were taken with 0.65, which reads about 0.6% higher). Stay on Scarb 2.18 (Sierra 1.8.0) for
 deploys: Sepolia RPC nodes currently fail fee estimation for Sierra 1.10.0
 classes (Scarb 2.22) with JSON-RPC `-32603 Internal error`.
