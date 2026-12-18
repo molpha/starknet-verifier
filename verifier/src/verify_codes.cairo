@@ -19,3 +19,8 @@ pub const R_BAD_QUORUM: u8 = 7;
 pub const R_BAD_AGGREGATE: u8 = 8;
 pub const R_BAD_SIGNATURE: u8 = 9;
 pub const R_STALE: u8 = 10;
+
+/// Returned only by `verify_provenance`, never by `verify`: the attestation verified, but no
+/// provider bit names the required provider id. Outside the shared `0..10` range on purpose,
+/// and equal to `MolphaLib.L_PROVIDER_ABSENT` on the EVM.
+pub const R_PROVIDER_ABSENT: u8 = 0xF4;

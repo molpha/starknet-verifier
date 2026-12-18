@@ -3,4 +3,7 @@ mod curve_assumptions;
 mod e2e;
 mod fixtures;
 mod parity;
+mod provider;
+mod provider_vectors;
+mod provider_vectors_data;
 mod support;
