@@ -103,8 +103,9 @@ message = keccak256(
 `chainId` is deliberately absent: one signing ceremony produces one payload that
 verifies everywhere. `signersBitmap` is 0-based — bit `i` is key slot `i` of that
 registry version. Bits `0..63` are nodes and bit `64 + p` is provider slot `p`
-(slots `1..191`; 0 is reserved for the Molpha signer). A provider bit counts
-toward `signaturesRequired` like a node bit, at most one provider bit may be set
+(slots `1..191`; 0 is reserved for the Molpha signer). Provider keys are kept
+apart from the node table, in records that name the versions each key signs
+for. A provider bit counts toward `signaturesRequired` like a node bit, at most one provider bit may be set
 (`R_BAD_QUORUM`), and `verify_provenance(attestation, max_age, provider_id)` ties
 that bit to a stable provider id (`R_PROVIDER_ABSENT`, `0xF4`, otherwise).
 
@@ -208,38 +209,43 @@ L2 gas measured with snforge 0.65 (each benchmark run alone: `snforge test verif
 Baseline fixture: 12 nodes, signatures_required=5, 7 signers in bitmap. Committee selection is not part of `verify`.
 
 Operation	L2 gas
-verify (success)	~21,619,356
-verify (tampered)	~21,619,456
-add_node (first)	~22,381,492
-add_node (12th)	~27,345,702
-remove_node (slot 4 of 12)	~6,225,615
+verify (success)	~21,564,756
+verify (tampered)	~21,564,856
+add_node (first)	~21,915,252
+add_node (12th)	~26,879,552
+remove_node (slot 4 of 12)	~5,759,475
 
-`add_node` and `remove_node` each publish a new registry version and copy the previous key set forward, so their cost grows with the table's length. That is the price of keeping every historical snapshot immutable. Holes are not copied (a new version's unwritten slots already read as holes), but every slot up to the end of the table is still read once.
+`add_node` and `remove_node` each publish a new registry version and copy the previous node table forward, so their cost grows with the table's length (at most 64 slots). That is the price of keeping every historical snapshot immutable. Holes are not copied (a new version's unwritten slots already read as holes), but every slot up to the end of the table is still read once.
 
 Verify cost vs signer count (18-node registry, signers are the lowest N live slots):
 
 Signers	L2 gas
-3	20,703,902
-5	21,145,924
-9	22,029,698
-12	22,692,596
-18	24,018,392
+3	20,647,652
+5	21,090,814
+9	21,976,868
+12	22,641,476
+18	23,970,692
 
 Cost grows with the signer count, because aggregation and Schnorr verification are all that is left.
 
 Provider signers (12 nodes, one provider with id 7; `bench_provider_*`):
 
 Operation	Provider slot 1	Provider slot 191
-verify, 5 nodes (reference)	21,146,674	21,146,674
-verify, 4 nodes + provider	21,173,233	21,174,033
-verify_provenance, 4 nodes + provider	21,603,438	21,604,968
-provider_id_at	—	512,805
-add_provider	27,097,002	27,096,912
-remove_provider	13,132,545	36,504,445
-add_node (12th, beside the provider)	31,161,532	43,063,132
-remove_node (slot 4, beside the provider)	9,921,275	21,822,875
+verify, 5 nodes (reference)	21,091,564	21,091,564
+verify, 4 nodes + provider	21,135,330	21,137,000
+verify_provenance, 4 nodes + provider	21,317,940	21,320,340
+provider_id_at	—	203,330
+add_provider	21,790,942	21,790,942
+remove_provider	1,278,865	1,278,865
+add_node (12th, beside the provider)	26,879,552	26,879,552
+remove_node (slot 4, beside the provider)	5,759,475	5,759,475
 
-A provider round costs what a node round of the same size costs; the provider bit is found by its set bit, not by walking bits 64..255. A provider in slot `p` makes the key table `65 + p` slots long, and every later registry mutation reads that whole table, so assign provider slots from 1 upward.
+A provider's slot number costs nothing: its key is a record of its own, not a slot in the node table, so node changes never copy it and a provider change never copies the node table (the new version points back at the version that holds it). A provider round reads the slot's current record; a round signed at a version an older key covered walks the slot's history back, newest first (slot 1 held by three keys in turn, 4 nodes + provider):
+
+Round at the version of	L2 gas
+the current key	21,135,330
+the key before it (1 history entry)	21,363,430
+the key before that (2 history entries)	21,510,760
 
 Re-run from `verifier/`:
 

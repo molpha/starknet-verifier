@@ -22,16 +22,20 @@
 //! `signatures_required` = 3 for ≤5 signers, else `signer_count - 2`. Committee
 //! selection is not part of verification, so the cost is aggregation and Schnorr.
 
-use snforge_std::{start_cheat_caller_address, stop_cheat_caller_address};
+use snforge_std::{
+    start_cheat_block_timestamp, start_cheat_caller_address, stop_cheat_caller_address,
+};
 use verifier::interface::{
     Attestation, AttestationPayload, IVerifierDispatcher, IVerifierDispatcherTrait,
 };
 use verifier::{bitmap, secp256k1_utils as ec, verify_codes};
 use super::fixtures::{NODE_COUNT, SOURCE_ID, TIMESTAMP, compressed, fixture_nodes};
 use super::support::{
-    ADMIN, BENCH_NODE_COUNT, NO_MAX_AGE, call_verify_bench, deploy, fixture_attestation,
-    fixture_node_registration, register_fixture_nodes, register_nodes, register_provider,
-    remove_provider_as_admin, run_verify_bench, signed_attestation, tampered_attestation,
+    ADMIN, BENCH_NODE_COUNT, NO_MAX_AGE, TIMESTAMP_SECS, call_verify_bench, deploy,
+    fixture_attestation, fixture_node_registration, provider_key, provider_pop_digest,
+    register_fixture_nodes, register_nodes, register_provider, remove_provider_as_admin,
+    run_verify_bench, sign, signed_attestation, signed_attestation_with_provider_key,
+    tampered_attestation,
 };
 
 #[test]
@@ -290,6 +294,58 @@ fn bench_provider_verify_round_slot_1() {
 #[test]
 fn bench_provider_verify_round_slot_191() {
     bench_verify_provider_round(191);
+}
+
+/// Slot 1 held by `provider_key(1)`, `(6)` and `(9)` in turn, each removed before the next.
+/// A provider round at the version of key `k` walks back `2 - k` history entries.
+fn bench_verify_reused_slot(k: u32) {
+    let dispatcher = deploy();
+    // At the fixture's time, so every older version is inside its grace window.
+    start_cheat_block_timestamp(dispatcher.contract_address, TIMESTAMP_SECS);
+    register_fixture_nodes(dispatcher, NODE_COUNT);
+    let keys: Array<u32> = array![1, 6, 9];
+    let mut held: Array<u32> = array![];
+    let mut i: u32 = 0;
+    while i < 3 {
+        if i != 0 {
+            remove_provider_as_admin(dispatcher, 1);
+        }
+        let (comp, sk) = provider_key(*keys.at(i));
+        let (px, py) = ec::decompress(@comp);
+        let pop = sign(px, py, sk, provider_pop_digest(dispatcher.contract_address, @comp));
+        start_cheat_caller_address(dispatcher.contract_address, ADMIN());
+        dispatcher.add_provider(1, comp, pop, 100 + i);
+        stop_cheat_caller_address(dispatcher.contract_address);
+        held.append(dispatcher.get_registry_version());
+        i += 1;
+    }
+    let payload = AttestationPayload {
+        value: 3,
+        source_id: SOURCE_ID(),
+        registry_version: *held.at(k),
+        signatures_required: 5,
+        timestamp: TIMESTAMP,
+    };
+    let attestation = signed_attestation_with_provider_key(
+        payload, 0xf + bitmap::two_pow(65), *keys.at(k),
+    );
+    let (ok, code) = dispatcher.verify(attestation, NO_MAX_AGE);
+    assert(ok && code == verify_codes::R_OK, 'must verify');
+}
+
+#[test]
+fn bench_provider_verify_reused_slot_head() {
+    bench_verify_reused_slot(2);
+}
+
+#[test]
+fn bench_provider_verify_reused_slot_one_back() {
+    bench_verify_reused_slot(1);
+}
+
+#[test]
+fn bench_provider_verify_reused_slot_two_back() {
+    bench_verify_reused_slot(0);
 }
 
 fn bench_verify_provenance(slot: u32) {

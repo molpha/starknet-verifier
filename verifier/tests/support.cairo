@@ -236,6 +236,20 @@ pub fn bench_verify_config(signer_count: u32) -> (u32, u8) {
 /// keys, which is what the verifier reconstructs from the registry. Any subset of the twelve
 /// fixture nodes works, so tests can pick a quorum the fixture round did not.
 pub fn signed_attestation(payload: AttestationPayload, signers_bitmap: u256) -> Attestation {
+    sign_attestation(payload, signers_bitmap, Option::None)
+}
+
+/// `signed_attestation`, with every provider bit signed by `provider_key(key)` instead of the
+/// key of its own slot: a slot that held several keys in turn.
+pub fn signed_attestation_with_provider_key(
+    payload: AttestationPayload, signers_bitmap: u256, key: u32,
+) -> Attestation {
+    sign_attestation(payload, signers_bitmap, Option::Some(key))
+}
+
+fn sign_attestation(
+    payload: AttestationPayload, signers_bitmap: u256, provider_key_override: Option<u32>,
+) -> Attestation {
     let nodes = fixture_nodes();
     let q = CURVE_ORDER_Q();
     let mut sk_sum: u256 = 0;
@@ -266,7 +280,7 @@ pub fn signed_attestation(payload: AttestationPayload, signers_bitmap: u256) -> 
     let mut p: u32 = 0;
     while providers != 0 {
         if providers % 2 == 1 {
-            let (comp, sk) = provider_key(p);
+            let (comp, sk) = provider_key(provider_key_override.unwrap_or(p));
             let (px, py) = ec::decompress(@comp);
             sk_sum = addmod(sk_sum, sk, q);
             if have {

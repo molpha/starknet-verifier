@@ -82,16 +82,16 @@ pub trait IVerifier<TContractState> {
     /// Registers a node from its 33-byte compressed pubkey, gated by a Schnorr
     /// proof-of-possession over the registration domain. Admin only. The node
     /// takes the lowest hole in slots 0..63, else the slot after the last node;
-    /// with 64 live nodes it panics `'Max nodes reached'`, whatever the provider
-    /// slots hold.
+    /// with 64 live nodes it panics `'Max nodes reached'`. Provider keys live apart,
+    /// so they neither block a node slot nor add to the table a node change copies.
     fn add_node(ref self: TContractState, compressed_pubkey: ByteArray, pop: SchnorrProof);
 
     /// Registers a provider signer in provider slot `provider_slot` (`1..191`; bit
-    /// `64 + provider_slot`)
-    /// under the stable provider id `id`. Admin only. The key may not be, or ever have
-    /// been, a node or a provider, and `id` may not have been used before. The proof of
-    /// possession is the node construction over `PROVIDER_POP_DOMAIN`. Publishes a new
-    /// registry version.
+    /// `64 + provider_slot`) under the stable provider id `id`. Admin only. The slot must be
+    /// empty. The key may not be, or ever have been, a node or a provider, and `id` may not
+    /// have been used before. The proof of possession is the node construction over
+    /// `PROVIDER_POP_DOMAIN`. Publishes a new registry version that keeps the node table; the
+    /// key signs for it and every later version until it is removed.
     fn add_provider(
         ref self: TContractState,
         provider_slot: u32,
@@ -100,9 +100,10 @@ pub trait IVerifier<TContractState> {
         id: u32,
     );
 
-    /// Removes the provider in `provider_slot`. Admin only. The slot becomes a hole and trailing
-    /// holes are trimmed; the key and the id stay retired, and `provider_id_of_key` keeps
-    /// answering for older versions. Publishes a new registry version.
+    /// Removes the provider in `provider_slot`. Admin only. Publishes a new registry version that
+    /// keeps the node table; from it on the slot is empty and may take a new key and id. Older
+    /// versions still resolve the slot to the removed key, and `provider_id_of_key` keeps
+    /// answering for it.
     fn remove_provider(ref self: TContractState, provider_slot: u32);
 
     /// Removes a node by its Ethereum-style identity address. `index` is the
@@ -125,8 +126,8 @@ pub trait IVerifier<TContractState> {
     /// A retired address is never reusable.
     fn get_node_status(self: @TContractState, node: felt252) -> u8;
 
-    /// Number of key slots in the current registry version, holes included, and
-    /// through the last provider: with a provider in slot `p` it is at least `65 + p`.
+    /// Number of node key slots in the current registry version, holes included. Provider
+    /// slots are not part of the node table and never count.
     fn get_total_nodes(self: @TContractState) -> u32;
 
     /// Lifecycle status of the provider key `key`: 0 `NEVER`, 1 `ACTIVE`, 2 `RETIRED`.
@@ -136,15 +137,15 @@ pub trait IVerifier<TContractState> {
     /// it was never a provider.
     fn provider_id_of_key(self: @TContractState, key: felt252) -> (bool, u32);
 
-    /// The provider id of the key in provider slot `provider_slot` of `registry_version`:
-    /// `(false, 0)` for a hole or a slot past the table. Panics for an unknown version
+    /// The provider id of the key that held provider slot `provider_slot` in `registry_version`:
+    /// `(false, 0)` when the slot held none then (slot 0 included). Panics for an unknown version
     /// or a slot past 191.
     fn provider_id_at(
         self: @TContractState, registry_version: u32, provider_slot: u32,
     ) -> (bool, u32);
 
-    /// Plain-sum aggregate public key over every live key of the current version,
-    /// providers included.
+    /// Plain-sum aggregate public key over every live node key of the current version.
+    /// Provider keys are not part of it: a round signs with nodes, plus at most one provider.
     fn get_aggregate_key(self: @TContractState) -> (u256, u256);
 
     /// 0-based slot of `node` in the current version; `is_node` distinguishes

@@ -62,14 +62,22 @@ storage index `k + 1`, and bit `k` of `signersBitmap` reads index `k + 1`. Bit
 `i` therefore names the same node as blob element `i` on EVM. The bitmap itself
 is 0-based on every chain.
 
-Provider signers live in the same table. Bits `0..63` are node slots (`add_node`
-refuses a 65th node with `'Max nodes reached'`), and bit `64 + p` is provider
-slot `p`, at storage index `65 + p`; `add_provider(slot, key, pop, id)` takes
-slots `1..191`, slot 0 being reserved for the Molpha signer, with a proof of
-possession over `keccak256("MOLPHA_PROVIDER_POP_V1")`. Every set bit counts
-toward `signatures_required` and adds its key to the aggregate; more than one
-provider bit is `R_BAD_QUORUM`, checked before the threshold.
-`verify_provenance` runs `verify`, then reads the provider bit's key at the
+Bits `0..63` are node slots (`add_node` refuses a 65th node with
+`'Max nodes reached'`), and bit `64 + p` is provider slot `p`. Provider keys
+are not in the node table: each provider slot has a record (`provider_heads`)
+holding its key, its provider id and the versions it signs for (`from_version`
+inclusive, `to_version` exclusive, 0 while it is live), and the records a slot
+held before (`provider_history`, oldest first). `add_provider(slot, key, pop,
+id)` takes an empty slot `1..191` (slot 0 is reserved for the Molpha signer)
+with a proof of possession over `keccak256("MOLPHA_PROVIDER_POP_V1")`, and
+`remove_provider(slot)` closes the slot's record. Each publishes a version whose
+`keys_version` names the version that holds the node table, so the node table is
+not copied; a node change copies the node table and leaves the provider records
+as they are. `get_total_nodes` and `get_aggregate_key` cover nodes only. Every
+set bit counts toward `signatures_required` and adds its key to the aggregate;
+more than one provider bit is `R_BAD_QUORUM`, checked before the threshold, and
+so is a provider bit whose slot no record covers at the attestation's version.
+`verify_provenance` runs `verify`, then reads the provider record covering the
 attestation's own version and requires that it was registered under the given
 id (`R_PROVIDER_ABSENT`, `0xF4`, otherwise). Keys and provider ids are never
 reused. `tests/provider_vectors.cairo` holds the Cairo verifier to the Rust

@@ -1,7 +1,8 @@
-//! Provider signers: the key table's second segment (bits 64..255) and what it changes.
+//! Provider signers (bits 64..255) and what they change.
 //!
-//! Bits 0..63 are node slots, and bit `64 + p` is provider slot `p` (stored at index
-//! `65 + p`). The aggregate key is the plain sum of every set bit, providers included, and
+//! Bits 0..63 are node slots, and bit `64 + p` is provider slot `p`. Provider keys live in
+//! versioned records apart from the node table: a provider change publishes a version that keeps
+//! the node table. The aggregate key is the plain sum of every set bit, providers included, and
 //! `signatures_required` counts every set bit: a provider bit is one signer, like a node bit,
 //! and at most one provider bit may be set (Provider Signer Spec, Update 1).
 //!
@@ -109,7 +110,11 @@ fn add_provider_publishes_a_version_and_names_the_key() {
     let key = register_provider(dispatcher, 2, ID_TWO);
 
     assert(dispatcher.get_registry_version() == version + 1, 'new version');
-    assert(dispatcher.get_total_nodes() == 64 + 2 + 1, 'slots through the provider');
+    assert(dispatcher.get_total_nodes() == NODE_COUNT, 'a provider is no node slot');
+    let (known, id) = dispatcher.provider_id_at(version + 1, 2);
+    assert(known && id == ID_TWO, 'held from the new version');
+    let (known, _) = dispatcher.provider_id_at(version, 2);
+    assert(!known, 'not in the version before');
     assert(dispatcher.get_provider_status(key) == NODE_ACTIVE, 'provider active');
     assert(dispatcher.get_node_status(key) == NODE_NEVER, 'not a node');
     assert(!dispatcher.is_node(key), 'is_node is for nodes');
@@ -122,14 +127,17 @@ fn add_provider_publishes_a_version_and_names_the_key() {
 }
 
 #[test]
-fn a_provider_in_a_lower_slot_fills_a_hole_without_growing_the_table() {
+fn provider_slots_are_independent_of_each_other() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 3);
     register_provider(dispatcher, 5, 5);
-    assert(dispatcher.get_total_nodes() == 70, 'through slot 5');
-
     register_provider(dispatcher, 2, 2);
-    assert(dispatcher.get_total_nodes() == 70, 'slot 2 was inside the table');
+    assert(dispatcher.get_total_nodes() == 3, 'nodes only');
+    let latest = dispatcher.get_registry_version();
+    let (known, _) = dispatcher.provider_id_at(latest, 3);
+    assert(!known, 'a slot between them is empty');
+    let (known, _) = dispatcher.provider_id_at(latest - 1, 2);
+    assert(!known, 'slot 2 empty before its add');
 
     // Each provider signs a round of its own, so both keys are where their slots say. (Both at
     // once would be a bad quorum: one provider per attestation.)
@@ -143,9 +151,8 @@ fn the_first_and_last_provider_slots_are_accepted() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 5);
     register_provider(dispatcher, 1, 1);
-    assert(dispatcher.get_total_nodes() == 66, 'first slot');
     register_provider(dispatcher, 191, 191);
-    assert(dispatcher.get_total_nodes() == 256, 'the table is the 256-bit bitmap');
+    assert(dispatcher.get_total_nodes() == 5, 'nodes only');
 
     // Bit 255 is the top bit of the high word.
     let payload = payload_for(dispatcher, 5, 0);
@@ -338,14 +345,13 @@ fn the_sixty_fifth_node_is_rejected() {
     add_key(dispatcher, comp, sk);
 }
 
-/// A hole at or past slot 64 is a provider slot, and a node never takes it, however many
-/// holes sit above. A hole below 64 is still the node's.
+/// With 64 nodes and a provider, a freed node slot is still the next node's.
 #[test]
 fn a_node_never_takes_a_provider_slot_but_still_takes_a_node_hole() {
     let dispatcher = deploy();
     register_nodes(dispatcher, 64);
     register_provider(dispatcher, 3, 3);
-    assert(dispatcher.get_total_nodes() == 68, 'through the provider');
+    assert(dispatcher.get_total_nodes() == 64, 'nodes only');
 
     // Freeing node slot 9 lets a node in at slot 9, and the provider area is untouched.
     let (_, _, node9) = fixture_node_registration(dispatcher, 9);
@@ -357,7 +363,9 @@ fn a_node_never_takes_a_provider_slot_but_still_takes_a_node_hole() {
     let (px, py) = ec::decompress(@comp);
     add_key(dispatcher, comp, sk);
     assert(dispatcher.get_node_index(ec::point_eth_address(px, py)) == 9, 'took the lowest hole');
-    assert(dispatcher.get_total_nodes() == 68, 'table width unchanged');
+    assert(dispatcher.get_total_nodes() == 64, 'table width unchanged');
+    let (known, id) = dispatcher.provider_id_at(dispatcher.get_registry_version(), 3);
+    assert(known && id == 3, 'the provider carries over');
 }
 
 #[test]
@@ -367,7 +375,7 @@ fn a_full_node_segment_refuses_a_node_even_with_holes_in_the_provider_segment() 
     register_nodes(dispatcher, 64);
     register_provider(dispatcher, 3, 3);
 
-    // Slots 64..66 are holes, but the node segment is full.
+    // Provider slots are no node slots, and the node table is full.
     let (comp, sk) = synthetic_node(64);
     add_key(dispatcher, comp, sk);
 }
@@ -377,12 +385,12 @@ fn a_full_node_segment_refuses_a_node_even_with_holes_in_the_provider_segment() 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn remove_provider_leaves_a_hole_and_keeps_the_id_resolvable() {
+fn remove_provider_empties_the_slot_and_keeps_the_id_resolvable() {
     let dispatcher = deploy_at_fixture_time();
     register_fixture_nodes(dispatcher, 5);
     let first = register_provider(dispatcher, 1, 11);
     let second = register_provider(dispatcher, 4, 44);
-    assert(dispatcher.get_total_nodes() == 69, 'through slot 4');
+    assert(dispatcher.get_total_nodes() == 5, 'nodes only');
     let before = dispatcher.get_registry_version();
     let payload_before = payload_for(dispatcher, 5, 0);
     let attested_before = signed_attestation(payload_before, 0b11111 | provider_bit(1));
@@ -391,13 +399,17 @@ fn remove_provider_leaves_a_hole_and_keeps_the_id_resolvable() {
     remove_provider_as_admin(dispatcher, 1);
 
     assert(dispatcher.get_registry_version() == before + 1, 'new version');
-    assert(dispatcher.get_total_nodes() == 69, 'slot 4 keeps the table wide');
+    assert(dispatcher.get_total_nodes() == 5, 'node table unchanged');
+    let (known, _) = dispatcher.provider_id_at(before + 1, 1);
+    assert(!known, 'empty from the removal on');
+    let (known, id) = dispatcher.provider_id_at(before, 1);
+    assert(known && id == 11, 'held in the version before');
     assert(dispatcher.get_provider_status(first) == NODE_RETIRED, 'retired');
     assert(dispatcher.get_provider_status(second) == NODE_ACTIVE, 'neighbour untouched');
     let (known, id) = dispatcher.provider_id_of_key(first);
     assert(known && id == 11, 'id outlives the provider');
 
-    // The slot is a hole in the new version; the provider in slot 4 did not move.
+    // The slot is empty in the new version; the provider in slot 4 is untouched.
     let payload = payload_for(dispatcher, 5, 0);
     assert_rejects(
         dispatcher,
@@ -410,31 +422,23 @@ fn remove_provider_leaves_a_hole_and_keeps_the_id_resolvable() {
     assert_verifies(dispatcher, attested_before);
 }
 
+/// A provider change keeps the node table: the node aggregate and slot count carry over.
 #[test]
-fn removing_the_last_provider_trims_back_to_the_last_node() {
+fn provider_changes_keep_the_node_table() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 5);
-    register_provider(dispatcher, 7, 7);
-    assert(dispatcher.get_total_nodes() == 72, 'through slot 7');
-
-    remove_provider_as_admin(dispatcher, 7);
-    assert(dispatcher.get_total_nodes() == 5, 'no provider left');
-}
-
-#[test]
-fn trimming_stops_at_the_next_provider() {
-    let dispatcher = deploy();
-    register_fixture_nodes(dispatcher, 5);
+    let (agg_x, agg_y) = dispatcher.get_aggregate_key();
     register_provider(dispatcher, 2, 2);
     register_provider(dispatcher, 7, 7);
-
     remove_provider_as_admin(dispatcher, 7);
-    assert(dispatcher.get_total_nodes() == 67, 'back to the provider in slot 2');
+    assert(dispatcher.get_total_nodes() == 5, 'node table unchanged');
+    let (x, y) = dispatcher.get_aggregate_key();
+    assert(x == agg_x && y == agg_y, 'node aggregate unchanged');
 }
 
 #[test]
 #[should_panic(expected: ('Provider not found',))]
-fn remove_provider_rejects_a_hole_inside_the_table() {
+fn remove_provider_rejects_an_empty_slot_below_a_held_one() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 2);
     register_provider(dispatcher, 3, 3);
@@ -443,7 +447,7 @@ fn remove_provider_rejects_a_hole_inside_the_table() {
 
 #[test]
 #[should_panic(expected: ('Provider not found',))]
-fn remove_provider_rejects_a_slot_past_the_table() {
+fn remove_provider_rejects_an_empty_slot_above_a_held_one() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 2);
     register_provider(dispatcher, 3, 3);
@@ -561,47 +565,105 @@ fn a_node_added_after_a_provider_leaves_the_provider_in_place() {
     register_fixture_nodes(dispatcher, 5);
     register_provider(dispatcher, 5, 5);
 
-    // The next node takes slot 5 (bit 5): the lowest hole of the node segment. The copy-forward
-    // that publishes it skips the holes between the nodes and the provider, and they stay holes.
+    // The next node takes slot 5 (bit 5), after the last node. The provider is not in the node
+    // table, and its record covers the node's version.
     let (comp, pop, node5) = fixture_node_registration(dispatcher, 5);
     start_cheat_caller_address(dispatcher.contract_address, ADMIN());
     dispatcher.add_node(comp, pop);
     stop_cheat_caller_address(dispatcher.contract_address);
     assert(dispatcher.get_node_index(node5) == 5, 'node takes slot 5');
-    assert(dispatcher.get_total_nodes() == 70, 'table still ends at slot 5');
+    assert(dispatcher.get_total_nodes() == 6, 'nodes only');
     let payload = payload_for(dispatcher, 6, 8);
     assert_verifies(dispatcher, signed_attestation(payload, 0b111111 | provider_bit(5)));
 
-    // A hole between the node and provider segments is still a bad quorum.
+    // A node bit past the last node is still a bad quorum.
     let hole = Attestation {
         payload,
         signature: SchnorrSignature {
-            signature: 1, commitment: 0x1, signers_bitmap: 0b111111 | provider_bit(4),
+            signature: 1, commitment: 0x1, signers_bitmap: 0b1111111 | provider_bit(5),
         },
     };
     assert_rejects(dispatcher, hole, verify_codes::R_BAD_QUORUM);
 }
 
-/// The running aggregate at index 0 covers every live key, providers included: it is the key a
-/// signature has when every live slot signs.
+/// The running aggregate at index 0 covers the live node keys only: a provider change leaves it.
 #[test]
-fn the_aggregate_key_covers_providers() {
+fn the_aggregate_key_covers_nodes_only() {
     let dispatcher = deploy();
     register_fixture_nodes(dispatcher, 3);
     let (nodes_x, nodes_y) = dispatcher.get_aggregate_key();
 
     register_provider(dispatcher, 1, 1);
     let (with_x, with_y) = dispatcher.get_aggregate_key();
-    assert(with_x != nodes_x || with_y != nodes_y, 'aggregate changed');
-
-    let (comp, _) = provider_key(1);
-    let (px, py) = ec::decompress(@comp);
-    let (expected_x, expected_y) = ec::add_coords(nodes_x, nodes_y, px, py);
-    assert(with_x == expected_x && with_y == expected_y, 'nodes plus provider');
+    assert(with_x == nodes_x && with_y == nodes_y, 'provider not in the aggregate');
 
     remove_provider_as_admin(dispatcher, 1);
     let (back_x, back_y) = dispatcher.get_aggregate_key();
-    assert(back_x == nodes_x && back_y == nodes_y, 'aggregate restored');
+    assert(back_x == nodes_x && back_y == nodes_y, 'aggregate unchanged');
+}
+
+/// A slot held by three keys in turn: each version resolves the bit to the key that held the
+/// slot then (the head for the latest key, the history walk for the older two), and a version
+/// between two keys resolves it to none.
+#[test]
+fn each_version_uses_the_key_the_slot_held_then() {
+    let dispatcher = deploy_at_fixture_time();
+    register_fixture_nodes(dispatcher, 3);
+    let mut held: Array<u32> = array![];
+    let mut emptied: Array<u32> = array![];
+    let key_slots: Array<u32> = array![1, 6, 9];
+    let mut k: u32 = 0;
+    while k < 3 {
+        // Slot 1 takes the key `provider_key(key_slots[k])` under id 100 + k.
+        let (comp, sk) = provider_key(*key_slots.at(k));
+        let (px, py) = ec::decompress(@comp);
+        let pop = super::support::sign(
+            px, py, sk, super::support::provider_pop_digest(dispatcher.contract_address, @comp),
+        );
+        start_cheat_caller_address(dispatcher.contract_address, ADMIN());
+        dispatcher.add_provider(1, comp, pop, 100 + k);
+        stop_cheat_caller_address(dispatcher.contract_address);
+        held.append(dispatcher.get_registry_version());
+        remove_provider_as_admin(dispatcher, 1);
+        emptied.append(dispatcher.get_registry_version());
+        k += 1;
+    }
+
+    let mut k: u32 = 0;
+    while k < 3 {
+        let (known, id) = dispatcher.provider_id_at(*held.at(k), 1);
+        assert(known && id == 100 + k, 'id at its version');
+        let (known, _) = dispatcher.provider_id_at(*emptied.at(k), 1);
+        assert(!known, 'empty after removal');
+
+        let mut j: u32 = 0;
+        while j < 3 {
+            let attestation = super::support::signed_attestation_with_provider_key(
+                payload_at(*held.at(k), 3, k.into()), 0b111 | provider_bit(1), *key_slots.at(j),
+            );
+            if j == k {
+                assert_verifies(dispatcher, attestation);
+            } else {
+                assert_rejects(dispatcher, attestation, verify_codes::R_BAD_SIGNATURE);
+            }
+            j += 1;
+        }
+        let attestation = super::support::signed_attestation_with_provider_key(
+            payload_at(*emptied.at(k), 3, k.into()), 0b111 | provider_bit(1), *key_slots.at(k),
+        );
+        assert_rejects(dispatcher, attestation, verify_codes::R_BAD_QUORUM);
+        k += 1;
+    }
+}
+
+fn payload_at(version: u32, signatures_required: u8, salt: u256) -> AttestationPayload {
+    AttestationPayload {
+        value: VALUE() + salt,
+        source_id: SOURCE_ID(),
+        registry_version: version,
+        signatures_required,
+        timestamp: TIMESTAMP,
+    }
 }
 
 // ---------------------------------------------------------------------------
