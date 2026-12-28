@@ -1,9 +1,9 @@
 mod benchmarks;
 mod curve_assumptions;
-mod e2e;
-mod fixtures;
+mod data;
 mod parity;
-mod provider;
 mod provider_vectors;
-mod provider_vectors_data;
+mod registry_vectors;
 mod support;
+mod sync;
+mod verify;

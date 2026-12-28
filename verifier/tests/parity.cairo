@@ -1,199 +1,107 @@
-//! Cross-chain parity tests at the library level.
+//! Byte-level parity with the other verifiers.
 //!
-//! These prove the Cairo port reconstructs exactly the bytes the Solidity and
-//! Rust verifiers do: the same `(message, aggregateKey, signature, commitment)`
-//! verifies on every chain, and the keccak encodings match bit-for-bit. The expected values are
-//! generated from the EVM golden vectors by `scripts/gen_fixtures.mjs`, so a divergence shows up
-//! here rather than as a silently failing round in production.
+//! The attestations of the EVM verifier's `attestation.json`, which the TypeScript SDK runs too,
+//! must hash to the digests listed there and verify here as they are.
 
 use verifier::byte_utils::{
-    append_u256_be, append_u32_be, append_u64_be, append_u8_be, keccak_bytes,
+    append_u256_be, append_u32_be, append_u64_be, append_u8_be, keccak_bytes, read_be, read_u256_be,
 };
-use verifier::constants::MESSAGE_PREFIX;
-use verifier::{schnorr, secp256k1_utils as ec};
-use super::fixtures::{
-    AGG_X, AGG_Y, COMMITMENT, MESSAGE, REG_VERSION, SIGNATURE, SIGNERS_BITMAP, SIGS_REQUIRED,
-    SOURCE_ID, TIMESTAMP, VALUE, compressed, fixture_nodes,
-};
+use verifier::constants::{MESSAGE_PREFIX, PROVIDER_LOG_PREFIX, REGISTRY_ROOT_PREFIX};
+use verifier::interface::Attestation;
+use super::data::{Golden, load};
+use super::support::{assert_code, config, deploy_as, message};
 
+fn golden() -> Golden {
+    load("tests/data/golden.txt")
+}
+
+fn hash(text: ByteArray) -> u256 {
+    keccak_bytes(@text)
+}
+
+/// Starknet's keccak is little-endian; everything else in this repo rests on this conversion.
 #[test]
 fn keccak_is_evm_compatible() {
-    // keccak256("") — pins the big-endian convention of keccak_bytes. StarkNet's
-    // keccak builtin is little-endian, so this is the one test everything else
-    // in this file is downstream of.
-    let empty: ByteArray = "";
-    let h = keccak_bytes(@empty);
     assert(
-        h == u256 {
+        hash(
+            "",
+        ) == u256 {
             high: 0xc5d2460186f7233c927e7db2dcc703c0, low: 0xe500b653ca82273b7bfad8045d85a470,
         },
-        'keccak empty mismatch',
+        'keccak of nothing',
     );
 }
 
-/// The canonical 141-byte preimage, rebuilt here independently of the contract.
-fn evm_message_preimage() -> ByteArray {
-    let mut buf: ByteArray = "";
-    append_u256_be(ref buf, MESSAGE_PREFIX());
-    append_u256_be(ref buf, VALUE());
-    append_u256_be(ref buf, SOURCE_ID());
-    append_u32_be(ref buf, REG_VERSION);
-    append_u8_be(ref buf, SIGS_REQUIRED);
-    append_u64_be(ref buf, TIMESTAMP);
-    append_u256_be(ref buf, SIGNERS_BITMAP);
-    buf
+#[test]
+fn domain_separators_are_the_hashes_of_their_names() {
+    assert(hash("MOLPHA_MESSAGE_V2") == MESSAGE_PREFIX(), 'message');
+    assert(hash("MOLPHA_REGISTRY_ROOT_V1") == REGISTRY_ROOT_PREFIX(), 'registry root');
+    assert(hash("MOLPHA_PROVIDER_LOG_V1") == PROVIDER_LOG_PREFIX(), 'provider log');
 }
 
 #[test]
-fn message_encoding_matches_evm() {
-    // keccak256("MOLPHA_MESSAGE_V1" ‖ value ‖ sourceId ‖ u32 registryVersion
-    //           ‖ u8 signaturesRequired ‖ u64 timestamp (unix ms) ‖ signersBitmap)
-    let buf = evm_message_preimage();
-    assert(buf.len() == 141, 'preimage not 141 bytes');
-    assert(keccak_bytes(@buf) == MESSAGE(), 'message mismatch');
-}
-
-#[test]
-fn message_encoding_is_sensitive_to_field_widths() {
-    // Ported from `MessageFormatSpec.t.sol`. The narrow widths are the single
-    // easiest thing to get wrong in a port — encoding `signaturesRequired` as a
-    // u32, as an earlier revision of this contract did, still produces a
-    // perfectly well-formed digest that simply never matches anyone else's.
-    let canonical = keccak_bytes(@evm_message_preimage());
-
-    let mut wide_sigs: ByteArray = "";
-    append_u256_be(ref wide_sigs, MESSAGE_PREFIX());
-    append_u256_be(ref wide_sigs, VALUE());
-    append_u256_be(ref wide_sigs, SOURCE_ID());
-    append_u32_be(ref wide_sigs, REG_VERSION);
-    append_u32_be(ref wide_sigs, SIGS_REQUIRED.into());
-    append_u64_be(ref wide_sigs, TIMESTAMP);
-    append_u256_be(ref wide_sigs, SIGNERS_BITMAP);
-    assert(keccak_bytes(@wide_sigs) != canonical, 'u32 sigs must differ');
-
-    let mut wide_version: ByteArray = "";
-    append_u256_be(ref wide_version, MESSAGE_PREFIX());
-    append_u256_be(ref wide_version, VALUE());
-    append_u256_be(ref wide_version, SOURCE_ID());
-    append_u256_be(ref wide_version, REG_VERSION.into());
-    append_u8_be(ref wide_version, SIGS_REQUIRED);
-    append_u64_be(ref wide_version, TIMESTAMP);
-    append_u256_be(ref wide_version, SIGNERS_BITMAP);
-    assert(keccak_bytes(@wide_version) != canonical, 'u256 version must differ');
-
-    let mut wide_ts: ByteArray = "";
-    append_u256_be(ref wide_ts, MESSAGE_PREFIX());
-    append_u256_be(ref wide_ts, VALUE());
-    append_u256_be(ref wide_ts, SOURCE_ID());
-    append_u32_be(ref wide_ts, REG_VERSION);
-    append_u8_be(ref wide_ts, SIGS_REQUIRED);
-    append_u256_be(ref wide_ts, TIMESTAMP.into());
-    append_u256_be(ref wide_ts, SIGNERS_BITMAP);
-    assert(keccak_bytes(@wide_ts) != canonical, 'u256 timestamp must differ');
-}
-
-#[test]
-fn message_encoding_is_sensitive_to_field_order() {
-    // A reordered preimage is a valid keccak of a valid preimage; it is simply not the one
-    // anyone signs.
-    let mut reordered: ByteArray = "";
-    append_u256_be(ref reordered, MESSAGE_PREFIX());
-    append_u256_be(ref reordered, SOURCE_ID());
-    append_u32_be(ref reordered, REG_VERSION);
-    append_u32_be(ref reordered, SIGS_REQUIRED.into());
-    append_u256_be(ref reordered, SIGNERS_BITMAP);
-    append_u256_be(ref reordered, VALUE());
-    append_u64_be(ref reordered, TIMESTAMP);
-    assert(keccak_bytes(@reordered) != MESSAGE(), 'field order must matter');
-}
-
-#[test]
-fn decompress_and_aggregate_matches_evm() {
-    // Plain EC sum over the fixture's signer set, reproducing the aggregate key
-    // the EVM contract builds from its SSTORE2 blob. Bit `i` is node `i`.
-    let nodes = fixture_nodes();
-    let mut acc: Option<starknet::secp256k1::Secp256k1Point> = Option::None;
-    let mut i: u32 = 0;
-    while i < nodes.len() {
-        if (SIGNERS_BITMAP / verifier::bitmap::two_pow(i)) % 2 == 1 {
-            let (prefix, x, _sk) = *nodes.at(i);
-            let (px, py) = ec::decompress(@compressed(prefix, x));
-            let pt = ec::new_point(px, py).unwrap();
-            acc = match acc {
-                Option::None => Option::Some(pt),
-                Option::Some(a) => Option::Some(ec::add(a, pt)),
-            };
-        }
-        i += 1;
+fn golden_messages_and_signatures() {
+    let g = golden();
+    let mirror = deploy_as(config(), @g.registry, @g.entries);
+    assert(g.cases.len() == 2, 'two cases');
+    for c in g.cases.span() {
+        let att = *c.attestation;
+        let digest = message(att.payload, att.signature.node_bitmap, att.signature.provider_key_id);
+        assert(digest == *c.message_hash, 'message hash');
+        assert_code(mirror, att, *c.code, 'code');
     }
-    let (ax, ay) = ec::coords(acc.unwrap());
-    assert(ax == AGG_X(), 'aggregate x mismatch');
-    assert(ay == AGG_Y(), 'aggregate y mismatch');
+}
+
+/// The narrow widths and the order are the easiest thing to get wrong in a port. A wrong one still
+/// makes a well-formed digest, one that nobody signs.
+#[test]
+fn the_message_depends_on_widths_and_order() {
+    let att: Attestation = *golden().cases.at(0).attestation;
+    let p = att.payload;
+    let canonical = message(p, att.signature.node_bitmap, att.signature.provider_key_id);
+    let build = |wide_required: bool, wide_bitmap: bool, swapped: bool| -> u256 {
+        let mut buf: ByteArray = "";
+        append_u256_be(ref buf, MESSAGE_PREFIX());
+        let (first, second) = if swapped {
+            (p.source_id, p.value)
+        } else {
+            (p.value, p.source_id)
+        };
+        append_u256_be(ref buf, first);
+        append_u256_be(ref buf, second);
+        append_u32_be(ref buf, p.registry_version);
+        if wide_required {
+            append_u32_be(ref buf, p.signatures_required.into());
+        } else {
+            append_u8_be(ref buf, p.signatures_required);
+        }
+        append_u64_be(ref buf, p.timestamp);
+        if wide_bitmap {
+            append_u256_be(ref buf, att.signature.node_bitmap.into());
+        } else {
+            append_u64_be(ref buf, att.signature.node_bitmap);
+        }
+        append_u32_be(ref buf, att.signature.provider_key_id);
+        keccak_bytes(@buf)
+    };
+    assert(build(false, false, false) == canonical, 'canonical');
+    assert(build(true, false, false) != canonical, 'signatures_required');
+    assert(build(false, true, false) != canonical, 'node_bitmap');
+    assert(build(false, false, true) != canonical, 'order');
 }
 
 #[test]
-fn verify_trusted_accepts_evm_signature() {
-    assert(
-        schnorr::verify_trusted(AGG_X(), AGG_Y(), MESSAGE(), SIGNATURE(), COMMITMENT),
-        'evm signature rejected',
-    );
-}
-
-#[test]
-fn verify_trusted_rejects_tampered_message() {
-    assert(
-        !schnorr::verify_trusted(AGG_X(), AGG_Y(), MESSAGE() + 1, SIGNATURE(), COMMITMENT),
-        'tampered message accepted',
-    );
-}
-
-#[test]
-fn verify_trusted_rejects_wrong_commitment() {
-    assert(
-        !schnorr::verify_trusted(AGG_X(), AGG_Y(), MESSAGE(), SIGNATURE(), COMMITMENT + 1),
-        'wrong commitment accepted',
-    );
-}
-
-#[test]
-fn schnorr_verify_rejects_oversized_commitment_without_panicking() {
-    // A felt252 is wider than an Ethereum address. Hashing an oversized
-    // commitment would panic inside `append_address_be`, so the guard has to sit
-    // in front of it — `verify` reports malformed input, it does not trap.
-    let oversized: felt252 = 0x1_0000000000000000_0000000000000000_0000000000000000;
-    assert(
-        !schnorr::verify(AGG_X(), AGG_Y(), MESSAGE(), SIGNATURE(), oversized),
-        'oversized commitment accepted',
-    );
-}
-
-#[test]
-fn pop_digest_matches_the_registration_script() {
-    // `scripts/add_node.mjs` produces the proof-of-possession for real
-    // registrations, so its digest layout has to match the contract's byte for
-    // byte. A mismatch fails loudly at `add_node` rather than silently, but it
-    // fails after a deploy — cheaper to catch here.
-    //
-    // Expected value from:
-    //   popDigest("0x0123...cdef", 0x02 ‖ 0x11 * 32)
+fn bytes_read_back_as_written() {
+    let word = u256 {
+        high: 0x0102030405060708090a0b0c0d0e0f10, low: 0xf1f2f3f4f5f6f7f8f9fafbfcfdfeff00,
+    };
     let mut buf: ByteArray = "";
-    append_u256_be(ref buf, verifier::constants::POP_DOMAIN());
-    append_u256_be(
-        ref buf,
-        u256 { high: 0x0123456789abcdef0123456789abcdef, low: 0x0123456789abcdef0123456789abcdef },
-    );
-    buf.append_byte(2);
-    append_u256_be(
-        ref buf,
-        u256 { high: 0x11111111111111111111111111111111, low: 0x11111111111111111111111111111111 },
-    );
-
-    assert(
-        keccak_bytes(
-            @buf,
-        ) == u256 {
-            high: 0x9ba95d384378425ac25a998a4737701b, low: 0x21f02e85aeff1a163d6046629b94eac5,
-        },
-        'pop digest mismatch',
-    );
+    append_u8_be(ref buf, 0xab);
+    append_u256_be(ref buf, word);
+    append_u32_be(ref buf, 0xffffffff);
+    append_u64_be(ref buf, 0x8000000000000001);
+    assert(read_be(@buf, 0, 1) == 0xab, 'u8');
+    assert(read_u256_be(@buf, 1) == word, 'u256');
+    assert(read_be(@buf, 33, 4) == 0xffffffff, 'u32');
+    assert(read_be(@buf, 37, 8) == 0x8000000000000001, 'u64');
 }

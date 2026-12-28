@@ -61,7 +61,7 @@ We aim to:
 Examples include (but are not limited to):
 
 - signature verification bypass
-- Proof-of-Possession bypass
+- registry sync accepted without the required signers
 - malformed payload acceptance
 - registry corruption
 - aggregate public key manipulation
@@ -96,7 +96,7 @@ Please include references to relevant papers or standards whenever reporting cry
 The verifier is based on:
 
 - BIP-340 Schnorr signatures
-- MuSig2-compatible aggregate key construction
+- plain-sum aggregate keys; Solana checks a proof of possession for every key
 - Starknet elliptic curve primitives
 
 ---

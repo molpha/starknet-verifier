@@ -55,7 +55,7 @@ Features
 * Historical registry versioning
 * Stable registry slots (a removed node leaves a hole; nobody else moves)
 * Aggregate public key reconstruction
-* Proof-of-Possession (PoP) node registration
+* A registry mirrored from Solana, kept up to date by attestations: no owner, no admin
 * Stateless verification API
 
 ⸻
@@ -91,23 +91,24 @@ The field order and the narrow integer widths are load bearing — a `u32`
 perfectly well-formed digest that simply never matches the one the nodes signed.
 
 message = keccak256(
-    keccak256("MOLPHA_MESSAGE_V1")   32 bytes
+    keccak256("MOLPHA_MESSAGE_V2")   32 bytes
     value                            32
     sourceId                         32
     registryVersion       uint32 BE   4
     signaturesRequired    uint8        1
     timestamp             uint64 BE    8   (unix MILLISECONDS)
-    signersBitmap         uint256 BE  32
-)                                   = 141 bytes
+    nodeBitmap            uint64 BE    8
+    providerKeyId         uint32 BE    4   (0 = no provider)
+)                                   = 121 bytes
 
 `chainId` is deliberately absent: one signing ceremony produces one payload that
-verifies everywhere. `signersBitmap` is 0-based — bit `i` is key slot `i` of that
-registry version. Bits `0..63` are nodes and bit `64 + p` is provider slot `p`
-(slots `1..191`; 0 is reserved for the Molpha signer). Provider keys are kept
-apart from the node table, in records that name the versions each key signs
-for. A provider bit counts toward `signaturesRequired` like a node bit, at most one provider bit may be set
-(`R_BAD_QUORUM`), and `verify_provenance(attestation, max_age, provider_id)` ties
-that bit to a stable provider id (`R_PROVIDER_ABSENT`, `0xF4`, otherwise).
+verifies everywhere. Bit `i` of `nodeBitmap` is node slot `i` of that registry
+version. `providerKeyId` names the data provider's key that signed too; it counts
+toward `signaturesRequired` as one signer, like a node, and at least one node must
+sign. Provider keys are not part of a registry version: each has its own active
+time. `verify` counts any provider's key on any source, so a consumer that needs one
+provider pins it with `verify_provenance(attestation, max_age, provider_id)`
+(`R_PROVIDER_ABSENT`, `0xF4`, otherwise).
 
 ⸻
 
@@ -126,8 +127,8 @@ Code	Meaning
 2	Unknown registry version
 3	Malformed input
 4	Registry version not yet active at this timestamp
-5	Registry version expired (superseded, past the 60s grace window)
-7	A signer bit names no registered node (past the last slot, or on a removed node's slot)
+5	Registry version expired (more than 600 s after the next version was published)
+7	A signer bit names no live node, the provider key is unknown or not active at the timestamp, or `signaturesRequired` is below the version's minimum
 8	Aggregate public key is the point at infinity
 9	Schnorr signature invalid
 10	Payload older than the caller's `max_age` (seconds, compared on `timestamp / 1000`)
@@ -156,13 +157,43 @@ This enables developers to reuse the same verification model regardless of execu
 
 ⸻
 
+Registry mirror
+
+Solana holds the only registry. This contract holds a copy of it, in two parts that
+advance on their own: the node versions and the provider key log. Each part is a chain
+of hashes, and each has a source whose Molpha rounds report its newest hash.
+
+* `sync_nodes(attestation, preimages)` takes every version after the mirror's own, and an
+  attestation of the last one's root.
+* `sync_providers(attestation, entries)` takes every provider log entry after the mirror's
+  last one, and an attestation of the resulting log root.
+
+Anybody may call them. A batch is accepted when the attestation is from the pinned source,
+is younger than the mirror's `max_age`, and is signed by the Molpha signer and at least
+`2f + 1` nodes (between 3 and 18, `f = (n - 1) / 3` of the `n` live nodes). The signature is
+checked only with keys the mirror held before the batch, and a node whose key the batch
+changes may not sign it. A refused batch changes nothing.
+
+The formats and rules are `docs/registry-sync.md` in molpha-verifier, shared byte for byte
+with the EVM verifier.
+
+Two things to know when you run a mirror:
+
+* Nobody can repair one. If a single registry version removes or replaces so many nodes that
+  the rest are fewer than the mirror's floor, that mirror can never take it: deploy a new one,
+  or change the registry in smaller steps.
+* A mirror that nobody syncs stays at its version. Rounds of newer versions get code 2 until
+  someone sends the batch.
+
+⸻
+
 Historical registry versioning
 
 Node membership changes never invalidate existing signatures.
 
-Every registry update creates a new immutable registry version while preserving all previous public keys.
-
-Each signed payload references the registry version it was produced against, allowing historical payloads to remain verifiable indefinitely.
+Every version stays in storage with the keys it had. A version stops accepting new rounds
+600 seconds after its successor was published, but a round dated inside its window verifies
+forever.
 
 ⸻
 
@@ -184,9 +215,9 @@ The repository includes tests for:
 
 * Threshold signature verification
 * Registry versioning, activation and expiry
-* Node registration and lifecycle status
-* Node removal with an index witness
-* Proof-of-Possession validation
+* Registry sync: the Rust reference's 63 whole batches and 34 malformed preimages and entries
+* Attacks on a sync: rogue keys in the batch, changed signers, wrong source, replays
+* A mirror built from the real devnet registry, compared with Solana's own roots
 * Aggregate public key reconstruction
 * Payload tampering
 * Message encoding, including field width and order sensitivity
@@ -194,97 +225,72 @@ The repository includes tests for:
 * Totality: `verify` returns a code rather than panicking, on any calldata
 * Cross-chain parity against the EVM golden vectors
 
-The golden fixtures in `verifier/tests/fixtures.cairo` are generated from the EVM
-verifier's own test vectors by `scripts/gen_fixtures.mjs`, so the Cairo suite is
-checked against the same bytes the Solidity and Rust suites are. Regenerate with:
+The vectors in `verifier/tests/data` are the Rust reference's and the EVM verifier's own,
+written by `scripts/gen_fixtures.mjs` from the EVM repo's `test/fixtures`, so all three
+verifiers run the same signatures, batches and outcomes. Regenerate with:
 
-node scripts/gen_fixtures.mjs
+node scripts/gen_fixtures.mjs ../evm-verifier
 
 ⸻
 
 Benchmarks
 
-L2 gas measured with snforge 0.65 (each benchmark run alone: `snforge test verifier_tests::benchmarks::<name> --exact --gas-report`). snforge 0.65 reads about 0.6% higher than 0.64 on the same code, so compare figures only within one snforge version.
+L2 gas of the one call, measured with snforge 0.65 on Scarb 2.18. Compare figures only
+within one snforge version.
 
-Baseline fixture: 12 nodes, signatures_required=5, 7 signers in bitmap. Committee selection is not part of `verify`.
+verify (18 live nodes)	L2 gas
+3 nodes	20,312,656
+5 nodes	20,813,812
+5 nodes + provider	21,057,072
+9 nodes	21,815,854
+18 nodes	24,070,651
 
-Operation	L2 gas
-verify (success)	~21,564,756
-verify (tampered)	~21,564,856
-add_node (first)	~21,915,252
-add_node (12th)	~26,879,552
-remove_node (slot 4 of 12)	~5,759,475
+sync (5 node signers + the Molpha signer, unless noted)	L2 gas
+sync_nodes: new node among 8	49,282,074
+sync_nodes: new node among 63 (18 signers)	52,677,972
+sync_nodes: new minimum only	40,204,641
+sync_providers: new key	25,323,265
+sync_providers: revocation	23,063,928
 
-`add_node` and `remove_node` each publish a new registry version and copy the previous node table forward, so their cost grows with the table's length (at most 64 slots). That is the price of keeping every historical snapshot immutable. Holes are not copied (a new version's unwritten slots already read as holes), but every slot up to the end of the table is still read once.
-
-Verify cost vs signer count (18-node registry, signers are the lowest N live slots):
-
-Signers	L2 gas
-3	20,647,652
-5	21,090,814
-9	21,976,868
-12	22,641,476
-18	23,970,692
-
-Cost grows with the signer count, because aggregation and Schnorr verification are all that is left.
-
-Provider signers (12 nodes, one provider with id 7; `bench_provider_*`):
-
-Operation	Provider slot 1	Provider slot 191
-verify, 5 nodes (reference)	21,091,564	21,091,564
-verify, 4 nodes + provider	21,135,330	21,137,000
-verify_provenance, 4 nodes + provider	21,317,940	21,320,340
-provider_id_at	—	203,330
-add_provider	21,790,942	21,790,942
-remove_provider	1,278,865	1,278,865
-add_node (12th, beside the provider)	26,879,552	26,879,552
-remove_node (slot 4, beside the provider)	5,759,475	5,759,475
-
-A provider's slot number costs nothing: its key is a record of its own, not a slot in the node table, so node changes never copy it and a provider change never copies the node table (the new version points back at the version that holds it). A provider round reads the slot's current record; a round signed at a version an older key covered walks the slot's history back, newest first (slot 1 held by three keys in turn, 4 nodes + provider):
-
-Round at the version of	L2 gas
-the current key	21,135,330
-the key before it (1 history entry)	21,363,430
-the key before that (2 history entries)	21,510,760
+A version stores only the slots it changed. The newest version is read directly; a round at an
+older one walks back one step for each later change of a signer's slot (5 of 8 nodes, one slot
+changed three times since: 20,966,902). A node sync reads and hashes all 64 slots, which is most
+of its cost.
 
 Re-run from `verifier/`:
 
 scarb run bench
-snforge test bench_gas_snapshot --gas-report
-snforge test bench_verify_signer_scaling --gas-report
-snforge test bench_provider --gas-report
-
-⸻
 
 ⸻
 
 Deployment
 
-Configure your environment:
+A verifier starts as a copy of the Solana registry. Write that copy to a file (this only reads
+Solana):
 
-export STARKNET_RPC_URL=...
-export PROTOCOL_ADMIN=...          # constructor admin address
+SOLANA_RPC_URL=... node scripts/mirror-state.mjs --program <program id> \
+  --registry-source <0x..> --provider-log-source <0x..> --max-age <seconds> \
+  --out mirror-state.json
 
-The deploying account comes from your sncast configuration (`snfoundry.toml`),
-not from environment variables.
+The two source ids and `--max-age` are fixed for the contract's life.
 
 Deploy to Starknet Sepolia:
 
+export STARKNET_RPC_URL=...
 ./scripts/deploy_testnet.sh
+
+The deploying account comes from your sncast configuration (`snfoundry.toml`), not from
+environment variables, and gets no rights over the contract. The script reads both roots back and
+fails if they are not Solana's.
 
 Deployed verifiers:
 
 | Network | Address | Source |
 |---------|---------|--------|
-| Starknet Sepolia | `0x0134f5bf69aac953b62b3589f87f771c723f310c3c367af7cf1c86b048b764b4` | commit `2fd38d6`, the stable-slots verifier of Dzembronia (A4) |
+| Starknet Sepolia | `0x0134f5bf69aac953b62b3589f87f771c723f310c3c367af7cf1c86b048b764b4` | commit `2fd38d6`, the stable-slots verifier of Dzembronia (A4). Message V1: it does not verify V2 rounds |
 | Starknet Sepolia | `0x032b9f47f12189668b94a5d62fb7d60f968ed0dbaf22090649d1d7a91d79cc38` | earlier verifier, replaced; do not use |
 
-The node set of a deployed verifier is copied from the Solana registry by its admin; nothing syncs it.
-
-Register a node (derives the compressed key, builds the proof-of-possession, and
-invokes `add_node`):
-
-./scripts/add_node.sh
+No V2 verifier is deployed yet.
 
 ⸻
 

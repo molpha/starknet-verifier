@@ -1,200 +1,82 @@
 #!/usr/bin/env node
-/**
- * Regenerates `verifier/tests/fixtures.cairo` from the Molpha EVM golden
- * vectors, so the Cairo suite is checked against the same bytes the Solidity
- * and Rust suites are, and nobody hand-transcribes a u256 limb.
- *
- * Sources (paths relative to this repo's parent directory):
- *   molpha-core-contracts/test/fixtures/fixture.json      12-node round + keys
- *   molpha-core-contracts/test/fixtures/attestation.json  end-to-end + codes
- *
- * Usage: node scripts/gen_fixtures.mjs [path/to/molpha-core-contracts]
- */
-import fs from "node:fs";
-import path from "node:path";
+// Writes `verifier/tests/data/*.txt`, the vectors the Cairo tests run, from the EVM verifier's
+// `test/fixtures/*.json`. Those hold the Rust reference's vectors as they are, so all three verifiers
+// are held to the same signatures, batches and outcomes. No dependencies.
+//
+//   node scripts/gen_fixtures.mjs [path/to/evm-verifier]
+//
+// Each file is one value in Cairo's `Serde` form, one felt per line; the matching types are in
+// `verifier/tests/data.cairo`.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { keccak_256 } from "@noble/hashes/sha3.js";
-import { Point } from "@noble/secp256k1";
+import { bytes, constructorCalldata, felt, list, nodeTable, u256 } from "./serde.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const repo = path.resolve(here, "..");
-const core = process.argv[2] ?? path.resolve(repo, "..", "molpha-core-contracts");
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const evm = process.argv[2] ?? resolve(repo, "..", "evm-verifier");
+const load = (name) => JSON.parse(readFileSync(join(evm, "test", "fixtures", name), "utf8"));
 
-const MESSAGE_PREFIX = keccak_256(Buffer.from("MOLPHA_MESSAGE_V1"));
+/** A short string; what does not fit in one felt is cut. */
+const text = (s) => ["0x" + Buffer.from(s.slice(0, 31), "ascii").toString("hex")];
+const attestation = ({ payload: p, signature: s }) => [
+  ...u256(p.value), ...u256(p.sourceId), ...felt(p.registryVersion), ...felt(p.signaturesRequired), ...felt(p.timestamp),
+  ...u256(s.signature), ...felt(s.commitment), ...felt(s.nodeBitmap), ...felt(s.providerKeyId),
+];
+/** The rule's name as the contract panics with it. */
+const reason = (r) => text(r.replace(/^Attestation\./, ""));
 
-const strip = (s) => String(s).replace(/^0x/i, "");
-const hex = (s) => Uint8Array.from(Buffer.from(strip(s), "hex"));
-const u32be = (v) => Uint8Array.from([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
-const u8be = (v) => Uint8Array.from([Number(v) & 255]);
-const ubig = (v, n) => {
-  const b = Buffer.alloc(n);
-  let x = BigInt(v);
-  for (let i = n - 1; i >= 0; i--) { b[i] = Number(x & 255n); x >>= 8n; }
-  return Uint8Array.from(b);
-};
-const cat = (...a) => {
-  const t = new Uint8Array(a.reduce((s, x) => s + x.length, 0));
-  let o = 0;
-  for (const x of a) { t.set(x, o); o += x.length; }
-  return t;
-};
-const big = (v) => (typeof v === "string" && /^0x/i.test(v) ? BigInt(v) : BigInt(v));
-
-/** Cairo `u256 { high, low }` literal. */
-const u256lit = (v) => {
-  const x = BigInt(v);
-  const high = (x >> 128n).toString(16).padStart(32, "0");
-  const low = (x & ((1n << 128n) - 1n)).toString(16).padStart(32, "0");
-  return `u256 { high: 0x${high}, low: 0x${low} }`;
-};
-
-function messageHash(p, signersBitmap) {
-  return cat(
-    MESSAGE_PREFIX,
-    hex(p.value), hex(p.sourceId),
-    u32be(p.registryVersion), u8be(p.signaturesRequired),
-    ubig(p.timestamp, 8), ubig(signersBitmap, 32),
-  );
+function save(name, felts) {
+  writeFileSync(join(repo, "verifier", "tests", "data", `${name}.txt`), felts.join("\n") + "\n");
+  console.log(`${name}: ${felts.length} felts`);
 }
+mkdirSync(join(repo, "verifier", "tests", "data"), { recursive: true });
 
-/** Plain EC sum of the pubkeys named by `bitmap` (bit i = node i). */
-function aggregate(pubkeys, bitmap) {
-  let acc = null;
-  for (let i = 0; i < pubkeys.length; i++) {
-    if ((BigInt(bitmap) >> BigInt(i)) & 1n) {
-      const p = Point.fromHex(strip(pubkeys[i]));
-      acc = acc === null ? p : acc.add(p);
-    }
-  }
-  if (acc === null) throw new Error("empty signer set");
-  const a = acc.toAffine();
-  return [a.x, a.y];
+const sync = load("registry_sync.json");
+save("config", [...u256(sync.programId), ...u256(sync.registrySourceId), ...u256(sync.providerLogSourceId), ...felt(3600)]);
+save("versions", list(sync.versions, (v) => [
+  ...felt(v.version), ...felt(v.publishedAt), ...felt(v.minSignatures), ...u256(v.previousRoot), ...u256(v.nodeKeysHash),
+  ...u256(v.root), ...bytes(v.preimage), ...nodeTable(v.nodeKeys),
+]));
+save("log", list(sync.log, (l) => [...bytes(l.entry), ...u256(l.root)]));
+save("rejects", list(sync.rejects, (r) => [...text(r.name), ...felt(r.version), ...bytes(r.preimage), ...reason(r.reason)]));
+save("log_rejects", list(sync.logRejects, (r) => [...text(r.name), ...felt(r.logEntries), ...bytes(r.entry), ...reason(r.reason)]));
+for (const [name, batches] of [["syncs", sync.syncs], ["psyncs", sync.psyncs]]) {
+  save(name, list(batches, (b) => [
+    ...text(b.name), ...felt(b.version), ...felt(b.successorPublishedAt), ...felt(b.logEntries), ...felt(b.clock),
+    ...felt(b.maxAge), ...attestation(b.attestation), ...reason(b.outcome), ...list(b.items, bytes),
+  ]));
 }
+save("windows", list(sync.windows, (w) => [
+  ...text(w.name), ...felt(w.timestamp), ...felt(w.publishedAt), ...felt(w.successorPublishedAt), ...felt(w.accepted ? 1 : 0),
+]));
+save("floors", list(sync.floors, felt));
 
-const fixture = JSON.parse(fs.readFileSync(path.join(core, "test/fixtures/fixture.json"), "utf8"));
-const attest = JSON.parse(fs.readFileSync(path.join(core, "test/fixtures/attestation.json"), "utf8"));
+const provider = load("provider_keys.json");
+save("provider_keys", list(provider.keys, (k) => [
+  ...felt(k.keyId), ...felt(k.memberId), ...u256(k.x), ...u256(k.y), ...felt(k.activeFrom), ...felt(k.revokedAt),
+]));
+save("provider_registries", list(provider.registries, (r) => [...felt(r.version), ...felt(r.slotCount), ...nodeTable(r.nodeKeys)]));
+save("provider_cases", list(provider.cases, (c) => [
+  ...text(c.name), ...felt(c.registry),
+  ...attestation({
+    payload: {
+      value: provider.value, sourceId: provider.sourceId, registryVersion: provider.registries[c.registry].version,
+      signaturesRequired: c.required, timestamp: c.timestamp,
+    },
+    signature: { signature: c.s, commitment: c.commitment, nodeBitmap: c.nodeBitmap, providerKeyId: c.providerKeyId },
+  }),
+  ...felt(c.providerId), ...reason(c.verify), ...reason(c.provenance),
+]));
 
-const d = fixture.dataUpdate;
-const s = fixture.schnorrSignature;
-const nodeCount = fixture.nodePubkeys.length;
+const golden = load("attestation.json");
+const { registry } = golden;
+save("golden", [
+  ...felt(registry.version), ...u256(4), ...felt(registry.publishedAt), ...felt(registry.minSignatures), ...nodeTable(registry.nodeKeys),
+  ...list(registry.providerLog, bytes),
+  ...list(golden.cases, (c) => [...attestation(c.attestation), ...u256(c.expected.messageHash), ...felt(c.expected.verifyCode)]),
+]);
 
-// Self-checks: if any of these fail, the EVM fixture moved and the Cairo port
-// must be re-examined, not the expectations quietly updated.
-const msg = keccak_256(messageHash(d, s.signersBitmap));
-const msgHex = "0x" + Buffer.from(msg).toString("hex");
-if (msgHex !== fixture.messageHash.toLowerCase()) {
-  throw new Error(`messageHash mismatch: computed ${msgHex}, fixture ${fixture.messageHash}`);
-}
-// Verification does not check committee selection, so the only structural check on the signer
-// set is that every set bit names a registered node.
-if ((BigInt(s.signersBitmap) >> BigInt(nodeCount)) !== 0n) {
-  throw new Error("fixture signers name a slot past the last node");
-}
-const [aggX, aggY] = aggregate(fixture.nodePubkeys, s.signersBitmap);
-
-const nodes = fixture.nodePubkeys.map((pk, i) => {
-  const c = strip(pk);
-  return { prefix: parseInt(c.slice(0, 2), 16), x: BigInt("0x" + c.slice(2)), sk: BigInt(fixture.secretKeys[i]) };
-});
-
-const cases = attest.cases.map((c) => {
-  const p = c.attestation.payload;
-  const sg = c.attestation.signature;
-  const h = "0x" + Buffer.from(keccak_256(messageHash(p, sg.signersBitmap))).toString("hex");
-  if (h !== c.expected.messageHash.toLowerCase()) {
-    throw new Error(`${c.name}: messageHash mismatch`);
-  }
-  if ((BigInt(sg.signersBitmap) >> BigInt(nodeCount)) !== 0n) {
-    throw new Error(`${c.name}: signers name a slot past the last node`);
-  }
-  return { ...c, payload: p, sig: sg };
-});
-
-const out = [];
-const w = (l = "") => out.push(l);
-
-w("//! Golden fixtures shared by the parity and end-to-end tests.");
-w("//!");
-w("//! GENERATED by `scripts/gen_fixtures.mjs` — do not edit by hand. Values come");
-w("//! from the Molpha EVM golden vectors");
-w("//! (`molpha-core-contracts/test/fixtures/{fixture,attestation}.json`), which the");
-w("//! Solidity and Rust suites assert against too. Regenerating is how a");
-w("//! cross-VM change reaches this file; editing a constant to make a test pass");
-w("//! would hide exactly the drift these fixtures exist to catch.");
-w();
-w("use verifier::byte_utils::append_u256_be;");
-w();
-w(`// ---- ${nodeCount}-node round (fixture.json) ----`);
-w(`pub const REG_VERSION: u32 = ${d.registryVersion};`);
-w(`pub const SIGS_REQUIRED: u8 = ${d.signaturesRequired};`);
-w(`pub const NODE_COUNT: u32 = ${nodeCount};`);
-w(`pub const TIMESTAMP: u64 = ${d.timestamp};`);
-w(`pub const SIGNERS_BITMAP: u256 = ${s.signersBitmap};`);
-w(`pub const COMMITMENT: felt252 = 0x${strip(s.commitment).toLowerCase()};`);
-w();
-for (const [name, val] of [
-  ["SOURCE_ID", BigInt(d.sourceId)], ["VALUE", BigInt(d.value)],
-  ["SIGNATURE", BigInt(s.signature)], ["MESSAGE", BigInt(fixture.messageHash)],
-  ["AGG_X", aggX], ["AGG_Y", aggY],
-]) {
-  w(`pub fn ${name}() -> u256 {`);
-  w(`    ${u256lit(val)}`);
-  w("}");
-}
-w();
-w(`/// (prefix, x, secret_key) for each of the ${nodeCount} fixture nodes, in index order.`);
-w("pub fn fixture_nodes() -> Array<(u8, u256, u256)> {");
-w("    array![");
-for (const n of nodes) {
-  w("        (");
-  w(`            ${n.prefix},`);
-  w(`            ${u256lit(n.x)},`);
-  w(`            ${u256lit(n.sk)},`);
-  w("        ),");
-}
-w("    ]");
-w("}");
-w();
-w("/// Builds a 33-byte compressed pubkey ByteArray from prefix + x.");
-w("pub fn compressed(prefix: u8, x: u256) -> ByteArray {");
-w("    let mut b: ByteArray = \"\";");
-w("    b.append_byte(prefix);");
-w("    append_u256_be(ref b, x);");
-w("    b");
-w("}");
-w();
-w("// ---- end-to-end cases (attestation.json), same key set ----");
-w("//");
-w("// Each carries the code the EVM verifier returns, so the Cairo port is checked");
-w("// on the `(success, code)` pair rather than just acceptance.");
-cases.forEach((c, i) => {
-  const n = i + 1;
-  w();
-  w(`/// \`${c.name}\` (kind ${c.kind}): expects (${c.expected.verifyOk}, ${c.expected.verifyCode}).`);
-  w(`pub const CASE${n}_REG_VERSION: u32 = ${c.payload.registryVersion};`);
-  w(`pub const CASE${n}_SIGS_REQUIRED: u8 = ${c.payload.signaturesRequired};`);
-  w(`pub const CASE${n}_TIMESTAMP: u64 = ${c.payload.timestamp};`);
-  w(`pub const CASE${n}_SIGNERS_BITMAP: u256 = ${c.sig.signersBitmap};`);
-  w(`pub const CASE${n}_COMMITMENT: felt252 = 0x${strip(c.sig.commitment).toLowerCase()};`);
-  w(`pub const CASE${n}_EXPECTED_OK: bool = ${c.expected.verifyOk};`);
-  w(`pub const CASE${n}_EXPECTED_CODE: u8 = ${c.expected.verifyCode};`);
-  for (const [name, val] of [
-    [`CASE${n}_SOURCE_ID`, BigInt(c.payload.sourceId)],
-    [`CASE${n}_VALUE`, BigInt(c.payload.value)],
-    [`CASE${n}_SIGNATURE`, BigInt(c.sig.signature)],
-    [`CASE${n}_MESSAGE`, BigInt(c.expected.messageHash)],
-  ]) {
-    w(`pub fn ${name}() -> u256 {`);
-    w(`    ${u256lit(val)}`);
-    w("}");
-  }
-});
-
-const target = path.join(repo, "verifier/tests/fixtures.cairo");
-fs.writeFileSync(target, out.join("\n") + "\n");
-console.log(`wrote ${target}`);
-console.log(`  ${nodeCount} nodes, registryVersion ${d.registryVersion}`);
-console.log(`  messageHash    ${msgHex}`);
-console.log(`  signers        ${s.signersBitmap}`);
-console.log(`  aggregate      x=0x${aggX.toString(16)}`);
-console.log(`  ${cases.length} end-to-end case(s): ${cases.map((c) => c.name).join(", ")}`);
+// What `scripts/mirror-state.mjs` read from Solana devnet as `deploy_testnet.sh` passes it, and the roots
+// Solana stores.
+const state = load("mirror-state.json");
+save("devnet", [...constructorCalldata(state), ...u256(state.solana.root), ...u256(state.solana.providerLogRoot)]);

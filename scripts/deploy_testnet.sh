@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # Deploy the Molpha Verifier contract to Starknet Sepolia testnet.
 #
+# The verifier starts as a copy of the registry on Solana. Write that copy first:
+#
+#   SOLANA_RPC_URL=<rpc> node scripts/mirror-state.mjs --program <program id> \
+#     --registry-source <0x..> --provider-log-source <0x..> --max-age <seconds> \
+#     --out mirror-state.json
+#
+# After the deploy the script compares both of the contract's roots with Solana's and fails if they
+# differ. Nothing else can be set later: the contract has no owner.
+#
 # Prerequisites:
 #   - scarb 2.18 (Sierra 1.8.0; Sepolia currently fails on Sierra 1.10.0)
 #   - starknet-foundry 0.64+ (sncast); tested with 0.65
+#   - node 18+
 #   - A funded Sepolia account imported into sncast
 #
 # Setup (once):
@@ -15,11 +25,11 @@
 #   # Then uncomment `account` / `keystore` in snfoundry.toml, or export SNCAST_ACCOUNT.
 #
 # Usage:
-#   cp .env.example .env   # set PROTOCOL_ADMIN and STARKNET_RPC_URL
+#   cp .env.example .env   # set STARKNET_RPC_URL
 #   ./scripts/deploy_testnet.sh
 #
 # Environment:
-#   PROTOCOL_ADMIN    (required) ContractAddress for protocol_admin constructor arg
+#   MIRROR_STATE      (optional) file written by mirror-state.mjs, default mirror-state.json
 #   STARKNET_RPC_URL  (required) Starknet RPC endpoint (never commit API keys)
 #   SNCAST_PROFILE    (optional) snfoundry profile, default testnet
 #   SNCAST_ACCOUNT    (optional) account name, overrides snfoundry.toml
@@ -69,11 +79,13 @@ if [[ "$SIERRA_VERSION_LINE" != *"1.8.0"* ]]; then
   exit 1
 fi
 
-if [[ -z "${PROTOCOL_ADMIN:-}" ]]; then
-  echo "error: PROTOCOL_ADMIN is required (Starknet address for protocol_admin)." >&2
-  echo "  export PROTOCOL_ADMIN=0x...  or set it in .env" >&2
+MIRROR_STATE="${MIRROR_STATE:-$ROOT_DIR/mirror-state.json}"
+if [[ ! -f "$MIRROR_STATE" ]]; then
+  echo "error: no mirror state at $MIRROR_STATE. Write it with scripts/mirror-state.mjs." >&2
   exit 1
 fi
+# The build below changes directory.
+MIRROR_STATE="$(cd "$(dirname "$MIRROR_STATE")" && pwd)/$(basename "$MIRROR_STATE")"
 
 if [[ -z "${STARKNET_RPC_URL:-}" ]]; then
   echo "error: STARKNET_RPC_URL is required (Starknet RPC endpoint)." >&2
@@ -81,10 +93,14 @@ if [[ -z "${STARKNET_RPC_URL:-}" ]]; then
   exit 1
 fi
 
-if [[ ! "$PROTOCOL_ADMIN" =~ ^0x[0-9a-fA-F]+$ ]]; then
-  echo "error: PROTOCOL_ADMIN must be a hex Starknet address (0x...)." >&2
-  exit 1
-fi
+CALLDATA_TEXT="$(node "$SCRIPT_DIR/constructor-calldata.mjs" "$MIRROR_STATE")"
+CALLDATA=()
+while IFS= read -r felt; do CALLDATA+=("$felt"); done <<<"$CALLDATA_TEXT"
+{
+  read -r VERSION_CALLDATA
+  read -r EXPECTED_ROOT
+  read -r EXPECTED_LOG
+} <<<"$(node "$SCRIPT_DIR/constructor-calldata.mjs" "$MIRROR_STATE" --expect)"
 
 SNCAST_ARGS=(--profile "$SNCAST_PROFILE")
 if [[ -n "${SNCAST_ACCOUNT:-}" ]]; then
@@ -107,7 +123,7 @@ DEPLOY_ARGS=(
   --url "$STARKNET_RPC_URL"
   --package verifier
   --contract-name Verifier
-  --constructor-calldata "$PROTOCOL_ADMIN"
+  --constructor-calldata "${CALLDATA[@]}"
   "${SALT_ARGS[@]}"
 )
 
@@ -130,7 +146,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
       deploy
       --url "$STARKNET_RPC_URL"
       --class-hash "$CLASS_HASH"
-      --constructor-calldata "$PROTOCOL_ADMIN"
+      --constructor-calldata "${CALLDATA[@]}"
       "${SALT_ARGS[@]}"
       --dry-run
     )
@@ -150,9 +166,13 @@ if [[ "$DRY_RUN" == "1" ]]; then
   fi
 else
   echo "==> Declaring and deploying Verifier to Sepolia..."
-  echo "    protocol_admin:    $PROTOCOL_ADMIN"
+  echo "    mirror state:      $MIRROR_STATE"
 fi
 
+if [[ "$DRY_RUN" != "1" ]]; then
+  # The roots are read back below, so the deploy has to be on chain first.
+  SNCAST_ARGS+=(--json --wait)
+fi
 OUTPUT="$(sncast "${SNCAST_ARGS[@]}" "${DEPLOY_ARGS[@]}")"
 echo "$OUTPUT"
 
@@ -164,10 +184,35 @@ if [[ "$DRY_RUN" != "1" ]]; then
   {
     echo "network=sepolia"
     echo "profile=$SNCAST_PROFILE"
-    echo "protocol_admin=$PROTOCOL_ADMIN"
+    echo "mirror_state=$MIRROR_STATE"
     echo ""
     echo "$OUTPUT"
   } >"$OUT_FILE"
   echo ""
   echo "==> Deployment record saved to $OUT_FILE"
+
+  # Felts compare as numbers: the node drops leading zeros, and so may the file.
+  FIELD='
+    const [field, ...expected] = process.argv.slice(1);
+    const found = require("fs").readFileSync(0, "utf8").split("\n").filter((l) => l.startsWith("{"))
+      .map((l) => JSON.parse(l)[field]).filter((v) => v !== undefined).at(-1);
+    if (found === undefined) { console.error("error: no " + field + " in the sncast output."); process.exit(1); }
+    if (!expected.length) { console.log(found); process.exit(0); }
+    const numbers = (felts) => felts.map((f) => BigInt(f)).join(" ");
+    if (numbers(found) !== numbers(expected)) { console.error("  found:    " + found + "\n  expected: " + expected); process.exit(1); }
+  '
+  ADDRESS="$(node -e "$FIELD" contract_address <<<"$OUTPUT")"
+  # Usage: check_view <function> <expected felts> [calldata]
+  check_view() {
+    local args=(call --url "$STARKNET_RPC_URL" --contract-address "$ADDRESS" --function "$1")
+    if [[ -n "${3:-}" ]]; then args+=(--calldata "$3"); fi
+    # shellcheck disable=SC2086  # the expected felts are separate arguments
+    if ! sncast --profile "$SNCAST_PROFILE" --json "${args[@]}" | node -e "$FIELD" response_raw $2; then
+      echo "error: $1 of $ADDRESS is not what Solana holds. Do not use this contract." >&2
+      exit 1
+    fi
+  }
+  check_view get_registry_root "$EXPECTED_ROOT" "$VERSION_CALLDATA"
+  check_view get_provider_log "$EXPECTED_LOG"
+  echo "==> $ADDRESS holds the registry and the provider log of Solana."
 fi
