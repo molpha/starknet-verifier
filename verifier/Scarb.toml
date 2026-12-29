@@ -22,7 +22,7 @@ sierra = true
 
 [scripts]
 test = "snforge test"
-bench = "snforge test benchmarks --gas-report --detailed-resources"
+bench = "snforge test benchmarks --gas-report"
 
 [tool.scarb]
 allow-prebuilt-plugins = ["snforge_std"]

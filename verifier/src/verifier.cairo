@@ -1,94 +1,78 @@
-//! Molpha Verifier — StarkNet port of `Verifier.sol`.
+//! Molpha Verifier, the StarkNet port of `Verifier.sol`: verifies Molpha attestations against a
+//! mirror of the Solana registry.
 //!
-//! Stores the mirrored node public-key set indexed by `registry_version` and
-//! verifies Molpha PoP-Schnorr aggregate signatures. Holds no feed, round, or
-//! subscription state — every input is either in the snapshot (node
-//! coordinates by version) or in calldata protected by the aggregate signature.
+//! Two copies, each a chain of hashes on Solana, advance on their own:
 //!
-//! Storage model. Each registry version is an immutable snapshot: every
-//! `add_node` / `remove_node` publishes a new version and copies the prior node
-//! key set forward, so historical rounds stay permanently verifiable.
-//! Per-`(version, index)` coordinate maps hold the node keys, with index 0 reserved
-//! for the running plain-sum aggregate of the nodes and indices `1..=node_count`
-//! the node slots — so the `signers_bitmap` bit `i` maps to storage index `i + 1`,
-//! which is the same slot as blob element `i` on EVM. A version's node table lives
-//! under its `keys_version`: the version that last changed the nodes.
+//! - **Nodes.** 64 slots per registry version, node slot `i` signing at bit `i` of `node_bitmap`.
+//! An
+//!   attestation names its version, and a version accepts rounds dated from its publish time until
+//!   `REGISTRY_GRACE_SECONDS` after its successor's.
+//! - **Provider keys.** One record per key, never deleted. An attestation names a key by id, and a
+//!   key accepts rounds dated inside its own active time, whatever the registry version is.
 //!
-//! Slots are stable. Removing a node zeroes its slot (a hole) instead of moving
-//! the last node into it, so every other node keeps the bit it signs with;
-//! `add_node` takes the lowest hole, else the slot after the last. `node_count`
-//! is the number of slots, holes included, and trailing holes are trimmed.
-//! `verify` accepts any quorum of live slots: committee selection is not part of
-//! verification, and a set bit past the last slot or on a hole is `R_BAD_QUORUM`.
+//! Nobody owns this contract. `sync_nodes` and `sync_providers` take an attestation of Solana's
+//! newest root, signed by the Molpha signer and a quorum of the nodes this mirror already has.
 //!
-//! Provider signers. Bits `0..63` are node slots and bit `64 + p` is provider slot `p`,
-//! provider slot 0 being reserved for the Molpha signer. Provider keys live apart from the
-//! node table, one record per key a slot held, each naming the versions it signs for
-//! (`[from_version, to_version)`). A provider change publishes a version that reuses the
-//! node table (same `keys_version`), and a node change never copies a provider key. The
-//! aggregate key of a signature is the plain sum of every set bit, providers included, and
-//! `signatures_required` is checked against every set bit: a provider bit counts as one
-//! signer like a node bit, so a provider round carries `signatures_required - 1` nodes and
-//! the provider. An attestation carries at most one provider bit (`R_BAD_QUORUM`
-//! otherwise): a source names one provider, and a provider bit with no record for the
-//! version is `R_BAD_QUORUM` like a node hole. `verify_provenance` ties the provider bit
-//! to a stable provider id.
+//! **The signature of a batch is checked only with keys held before it.** The aggregate key is a
+//! plain sum, which is safe because Solana makes every key prove possession. A key read from a
+//! batch has proved nothing yet: it could be chosen to cancel the honest keys out of the sum, and
+//! its author alone could then sign for all of them. So both syncs check the signature before they
+//! read a key out of the batch, and a node that the batch changes may not sign it.
+//!
+//! Storage model. The EVM keeps one blob per version with the whole node table; here a version
+//! stores only the slots it changed. `node_heads[slot]` is the version that last changed a slot,
+//! and each change remembers the one before it, so a round at an older version walks back one step
+//! per later change of that slot. The newest version, which nearly every round names, never walks.
 
 #[starknet::contract]
 pub mod Verifier {
+    use starknet::get_block_timestamp;
     use starknet::secp256k1::Secp256k1Point;
     use starknet::storage::{
         Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess,
         StoragePointerWriteAccess,
     };
     use starknet::storage_access::StorePacking;
-    use starknet::{ContractAddress, get_block_timestamp, get_caller_address, get_contract_address};
     use crate::byte_utils::{
         append_u256_be, append_u32_be, append_u64_be, append_u8_be, is_address_sized, keccak_bytes,
     };
     use crate::constants::{
-        CURVE_ORDER_Q, MESSAGE_PREFIX, MILLIS_PER_SECOND, NODE_ACTIVE, NODE_NEVER, NODE_RETIRED,
-        NODE_SLOTS, POP_DOMAIN, PREVIOUS_GRACE, PROVIDER_POP_DOMAIN, PROVIDER_SLOTS, TWO_POW_64,
+        CURVE_ORDER_Q, MESSAGE_PREFIX, MILLIS_PER_SECOND, MIN_SIGNATURES_FLOOR, MOLPHA_SIGNER_ID,
+        NODE_SLOTS, REGISTRY_GRACE_SECONDS,
     };
-    use crate::interface::{Attestation, AttestationPayload, IVerifier, SchnorrProof};
-    use crate::{bitmap, schnorr, secp256k1_utils as ec, verify_codes};
+    use crate::interface::{
+        Attestation, AttestationPayload, IRegistryMirror, IVerifier, InitialRegistry, MirrorConfig,
+        PublicKey,
+    };
+    use crate::registry_sync::ProviderEntry;
+    use crate::{bitmap, registry_sync, schnorr, secp256k1_utils as ec, verify_codes};
 
-    /// `2^32` — stride used to pack `(version, index)` into a single storage key.
+    /// `2^32`: packs `(version, slot)` into one storage key.
     const SLOT_STRIDE: felt252 = 0x100000000;
 
-    /// One immutable registry snapshot's header. The node key set itself lives in
-    /// `key_x` / `key_y` under `keys_version`: the version itself after a node change, the
-    /// previous version's `keys_version` after a provider change. `node_count` is the number
-    /// of node slots, holes included (at most 64).
-    ///
-    /// `exists` is an explicit sentinel because an unwritten `Map` entry reads as
-    /// all-zero, and version 0 is a legitimate version. The entry is stored packed in one
-    /// `u128` (`RegistryEntryPacking`), so reading or writing it is one storage access.
-    #[derive(Drop, Copy, Serde)]
+    /// One registry version. `exists` is explicit because an unwritten `Map` entry reads as zero.
+    /// Stored in one `u128`, so reading or writing it is one storage access.
+    #[derive(Drop, Copy, PartialEq, Debug)]
     pub struct RegistryEntry {
         pub exists: bool,
         pub is_latest: bool,
-        pub node_count: u32,
-        pub activates_at: u64,
-        pub keys_version: u32,
+        /// Node slots up to the last live one, holes included (0..64).
+        pub slot_count: u32,
+        /// Slots that hold a key (0..64).
+        pub live_nodes: u32,
+        pub min_signatures: u8,
+        /// Solana unix seconds.
+        pub published_at: u64,
     }
 
-    /// A provider key's status (`NODE_NEVER` | `NODE_ACTIVE` | `NODE_RETIRED`) and its id, in
-    /// one storage entry. The id stays after removal: older versions still hold the key.
-    #[derive(Drop, Copy)]
-    struct ProviderRecord {
-        status: u8,
-        id: u32,
-    }
+    // Bit layout: `exists` 0, `is_latest` 1, `slot_count` 2..9, `live_nodes` 10..17,
+    // `min_signatures` 18..25, `published_at` 26..89.
+    const SLOT_COUNT_SHIFT: u128 = 0x4;
+    const LIVE_NODES_SHIFT: u128 = 0x400;
+    const MIN_SIGNATURES_SHIFT: u128 = 0x40000;
+    const PUBLISHED_AT_SHIFT: u128 = 0x4000000;
 
-    /// Bit layout of a stored `RegistryEntry`: `exists` (bit 0), `is_latest` (bit 1),
-    /// `node_count` (bits 2..9, at most 64), `activates_at` (bits 10..73), `keys_version`
-    /// (bits 74..105).
-    const ENTRY_COUNT_SHIFT: u128 = 0x4; // 2^2
-    const ENTRY_TIME_SHIFT: u128 = 0x400; // 2^10
-    const ENTRY_KEYS_SHIFT: u128 = 0x400000000000000000000; // 2^74
-
-    impl RegistryEntryPacking of StorePacking<RegistryEntry, u128> {
+    pub impl RegistryEntryPacking of StorePacking<RegistryEntry, u128> {
         fn pack(value: RegistryEntry) -> u128 {
             let exists: u128 = if value.exists {
                 1
@@ -102,291 +86,220 @@ pub mod Verifier {
             };
             exists
                 + is_latest
-                + value.node_count.into() * ENTRY_COUNT_SHIFT
-                + value.activates_at.into() * ENTRY_TIME_SHIFT
-                + value.keys_version.into() * ENTRY_KEYS_SHIFT
+                + value.slot_count.into() * SLOT_COUNT_SHIFT
+                + value.live_nodes.into() * LIVE_NODES_SHIFT
+                + value.min_signatures.into() * MIN_SIGNATURES_SHIFT
+                + value.published_at.into() * PUBLISHED_AT_SHIFT
         }
 
         fn unpack(value: u128) -> RegistryEntry {
             RegistryEntry {
                 exists: value % 2 == 1,
                 is_latest: (value / 2) % 2 == 1,
-                node_count: ((value / ENTRY_COUNT_SHIFT) % 0x100).try_into().unwrap(),
-                activates_at: ((value / ENTRY_TIME_SHIFT) % TWO_POW_64).try_into().unwrap(),
-                keys_version: (value / ENTRY_KEYS_SHIFT).try_into().unwrap(),
+                slot_count: ((value / SLOT_COUNT_SHIFT) % 0x100).try_into().unwrap(),
+                live_nodes: ((value / LIVE_NODES_SHIFT) % 0x100).try_into().unwrap(),
+                min_signatures: ((value / MIN_SIGNATURES_SHIFT) % 0x100).try_into().unwrap(),
+                published_at: (value / PUBLISHED_AT_SHIFT).try_into().unwrap(),
             }
         }
     }
 
-    /// The registry versions one provider key signs for, `[from_version, to_version)`, and its
-    /// id. `to_version` is 0 while the key is live.
-    #[derive(Drop, Copy)]
-    struct KeySpan {
-        id: u32,
-        from_version: u32,
-        to_version: u32,
+    /// Everything about a provider key but the key. `active_from` is never 0 in a stored record, so
+    /// 0 is a key this mirror does not know.
+    #[derive(Drop, Copy, PartialEq, Debug)]
+    pub struct ProviderRecord {
+        pub member_id: u32,
+        pub active_from: u64,
+        /// 0 while the key is not revoked.
+        pub revoked_at: u64,
     }
 
-    impl KeySpanPacking of StorePacking<KeySpan, u128> {
-        fn pack(value: KeySpan) -> u128 {
-            (value.to_version.into() * TWO_POW_64)
-                + (value.from_version.into() * 0x100000000)
-                + value.id.into()
+    const TWO_POW_64: u128 = 0x10000000000000000;
+
+    /// `active_from` (bits 0..63), `revoked_at` (64..127), `member_id` (128..159).
+    pub impl ProviderRecordPacking of StorePacking<ProviderRecord, felt252> {
+        fn pack(value: ProviderRecord) -> felt252 {
+            let packed = u256 {
+                low: value.active_from.into() + value.revoked_at.into() * TWO_POW_64,
+                high: value.member_id.into(),
+            };
+            packed.try_into().unwrap()
         }
 
-        fn unpack(value: u128) -> KeySpan {
-            KeySpan {
-                id: (value % 0x100000000).try_into().unwrap(),
-                from_version: ((value / 0x100000000) % 0x100000000).try_into().unwrap(),
-                to_version: (value / TWO_POW_64).try_into().unwrap(),
-            }
-        }
-    }
-
-    /// One key a provider slot held. `x == 0` is no record: no key has x = 0 (see `key_x`).
-    #[derive(Drop, Copy, starknet::Store)]
-    struct ProviderKey {
-        x: u256,
-        y: u256,
-        span: KeySpan,
-    }
-
-    impl ProviderRecordPacking of StorePacking<ProviderRecord, u64> {
-        fn pack(value: ProviderRecord) -> u64 {
-            value.id.into() * 0x100 + value.status.into()
-        }
-
-        fn unpack(value: u64) -> ProviderRecord {
+        fn unpack(value: felt252) -> ProviderRecord {
+            let packed: u256 = value.into();
             ProviderRecord {
-                status: (value % 0x100).try_into().unwrap(),
-                id: (value / 0x100).try_into().unwrap(),
+                member_id: packed.high.try_into().unwrap(),
+                active_from: (packed.low % TWO_POW_64).try_into().unwrap(),
+                revoked_at: (packed.low / TWO_POW_64).try_into().unwrap(),
             }
         }
     }
 
     #[storage]
     struct Storage {
-        protocol_admin: ContractAddress,
-        // Current registry version. Valid versions are `0..=registry_version`.
+        config: MirrorConfig,
         registry_version: u32,
-        // version -> immutable snapshot policy.
         registry_entries: Map<u32, RegistryEntry>,
-        // packed(version, index) -> affine x / y. Index 0 is the running aggregate. A stored
-        // key never has x = 0 (secp256k1 has no point with x = 0: 7 is not a square mod p, and
-        // every key passes `decompress`), so `key_x == 0` alone marks a hole.
-        key_x: Map<felt252, u256>,
-        key_y: Map<felt252, u256>,
-        // node identity address -> 1-based slot in the current version
-        // (0 = not in the current version).
-        node_indexes: Map<felt252, u32>,
-        // node identity address -> NODE_NEVER | NODE_ACTIVE | NODE_RETIRED.
-        node_status: Map<felt252, u8>,
-        // provider key address -> status and id (status NODE_NEVER = never a provider).
-        provider_records: Map<felt252, ProviderRecord>,
-        // provider ids ever registered; ids are never reused.
-        provider_id_used: Map<u32, bool>,
-        // provider slot -> the latest key it held (x = 0: never held one).
-        provider_heads: Map<u32, ProviderKey>,
-        // packed(provider slot, i) -> the keys the slot held before its head, oldest first.
-        // Only a version older than the head's reads them.
-        provider_history: Map<felt252, ProviderKey>,
-        // provider slot -> number of entries in `provider_history`.
-        provider_history_len: Map<u32, u32>,
+        registry_roots: Map<u32, u256>,
+        // node slot -> the version that last changed it. A slot nobody ever held reads version 0,
+        // where it is empty.
+        node_heads: Map<u32, u32>,
+        // packed(version, node slot) -> the key that version put there; zeros for a removal.
+        node_keys: Map<felt252, PublicKey>,
+        // packed(version, node slot) -> the version that changed the slot before.
+        node_previous: Map<felt252, u32>,
+        provider_log_root: u256,
+        provider_log_entries: u32,
+        // Provider key ids count from 1.
+        provider_key_count: u32,
+        provider_records: Map<u32, ProviderRecord>,
+        provider_keys: Map<u32, PublicKey>,
+        // The ids of the Molpha signer's keys, oldest first.
+        molpha_key_count: u32,
+        molpha_key_ids: Map<u32, u32>,
     }
 
     #[event]
     #[derive(Drop, starknet::Event)]
     pub enum Event {
-        LogNodeAdded: LogNodeAdded,
-        LogNodeRemoved: LogNodeRemoved,
-        LogProviderAdded: LogProviderAdded,
-        LogProviderRemoved: LogProviderRemoved,
-        LogProtocolAdminTransferred: LogProtocolAdminTransferred,
         RegistryAdvanced: RegistryAdvanced,
+        ProviderLogAdvanced: ProviderLogAdvanced,
+        ProviderKeyAdded: ProviderKeyAdded,
+        ProviderKeyRevoked: ProviderKeyRevoked,
     }
 
-    #[derive(Drop, starknet::Event)]
-    pub struct LogNodeAdded {
-        #[key]
-        pub node: felt252,
-        /// 0-based slot within the new version: the lowest hole, else the next slot.
-        pub index: u32,
-        pub registry_version: u32,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct LogNodeRemoved {
-        #[key]
-        pub node: felt252,
-        /// 0-based slot the node occupied in the superseded version; now a hole,
-        /// or trimmed if it was the last.
-        pub old_index: u32,
-        pub registry_version: u32,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct LogProviderAdded {
-        #[key]
-        pub key: felt252,
-        #[key]
-        pub id: u32,
-        /// Provider slot; the key signs at bit `64 + slot`.
-        pub slot: u32,
-        pub registry_version: u32,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct LogProviderRemoved {
-        #[key]
-        pub key: felt252,
-        #[key]
-        pub id: u32,
-        /// Provider slot, empty from `registry_version` on.
-        pub slot: u32,
-        pub registry_version: u32,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct LogProtocolAdminTransferred {
-        #[key]
-        pub previous_admin: ContractAddress,
-        #[key]
-        pub new_admin: ContractAddress,
-    }
-
-    /// Emitted by every registry mutation, so a watcher can follow version
-    /// progression without decoding the individual operations.
+    /// One per version, also for those a batch only passes through.
     #[derive(Drop, starknet::Event)]
     pub struct RegistryAdvanced {
         #[key]
         pub registry_version: u32,
-        pub node_count: u32,
-        pub activates_at: u64,
+        pub root: u256,
+        pub published_at: u64,
     }
 
+    #[derive(Drop, starknet::Event)]
+    pub struct ProviderLogAdvanced {
+        pub entries: u32,
+        pub root: u256,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct ProviderKeyAdded {
+        #[key]
+        pub key_id: u32,
+        #[key]
+        pub member_id: u32,
+        pub active_from: u64,
+    }
+
+    #[derive(Drop, starknet::Event)]
+    pub struct ProviderKeyRevoked {
+        #[key]
+        pub key_id: u32,
+        #[key]
+        pub member_id: u32,
+        pub revoked_at: u64,
+    }
+
+    /// Deploys a mirror that starts at one version and at one length of the provider log.
+    ///
+    /// The mirror computes its root and its log root from the data, so it cannot start with records
+    /// that disagree with them. **Nothing here proves the data is Solana's**: compare
+    /// `get_registry_root` and `get_provider_log` with the `RegistryState` account before using the
+    /// contract. `entries` is every provider log entry so far, from the first.
     #[constructor]
-    fn constructor(ref self: ContractState, initial_protocol_admin: ContractAddress) {
-        assert(initial_protocol_admin.into() != 0_felt252, 'Zero admin');
-        self.protocol_admin.write(initial_protocol_admin);
-        self.registry_version.write(0);
-        // Genesis is the empty set, active from time zero.
+    fn constructor(
+        ref self: ContractState,
+        config: MirrorConfig,
+        registry: InitialRegistry,
+        entries: Array<ByteArray>,
+    ) {
+        assert(
+            config.registry_source_id != 0
+                && config.provider_log_source_id != 0
+                && config.registry_source_id != config.provider_log_source_id
+                && config.max_age != 0,
+            'InvalidConfig',
+        );
+        self.config.write(config);
+
+        assert(registry.min_signatures >= MIN_SIGNATURES_FLOOR, 'MinSignaturesTooLow');
+        let mut table = registry.node_keys;
+        assert(table.len() <= NODE_SLOTS, 'InvalidNodeTable');
+        while table.len() < NODE_SLOTS {
+            table.append(PublicKey { x: 0, y: 0 });
+        }
+        let previous_root = if registry.previous_root == 0 {
+            registry_sync::registry_anchor(config.program_id)
+        } else {
+            registry.previous_root
+        };
+        let version = registry.version;
+        let mut slot: u32 = 0;
+        while slot < NODE_SLOTS {
+            let key = *table.at(slot);
+            if !registry_sync::is_empty(key) {
+                self._write_node(version, slot, key);
+            }
+            slot += 1;
+        }
+        let (slot_count, live_nodes) = registry_sync::count_nodes(table.span());
+        let root = registry_sync::registry_root(
+            previous_root,
+            version,
+            registry.published_at,
+            registry.min_signatures,
+            registry_sync::node_keys_hash(table.span()),
+        );
         self
-            .registry_entries
-            .write(
-                0,
+            ._store_version(
+                version,
+                root,
                 RegistryEntry {
-                    exists: true, is_latest: true, node_count: 0, activates_at: 0, keys_version: 0,
+                    exists: true,
+                    is_latest: true,
+                    slot_count,
+                    live_nodes,
+                    min_signatures: registry.min_signatures,
+                    published_at: registry.published_at,
                 },
             );
-    }
+        self.registry_version.write(version);
 
-    /// Packs `(version, index)` into one felt storage key.
-    fn slot(version: u32, index: u32) -> felt252 {
-        let v: felt252 = version.into();
-        v * SLOT_STRIDE + index.into()
+        let log_root = self
+            ._apply_entries(registry_sync::provider_log_anchor(config.program_id), entries.span());
+        self._store_log(log_root, entries.len());
     }
 
     #[abi(embed_v0)]
     impl VerifierImpl of IVerifier<ContractState> {
-        /// Total function: every path returns a code, none panics. See
-        /// `verify_codes` for the cross-VM numbering, and the stage order below
-        /// mirrors `Verifier.sol` exactly — each stage is observable through its
-        /// code, so reordering them is a behaviour change.
+        /// Total function: every path returns a code, none panics. The order below mirrors
+        /// `Verifier.sol` exactly. Each stage is observable through its code, so reordering them is
+        /// a behaviour change.
         fn verify(self: @ContractState, attestation: Attestation, max_age: u64) -> (bool, u8) {
-            let payload = attestation.payload;
-            let sig = attestation.signature;
-
-            // 1. Calldata-only guards, cheapest first.
-            if payload.signatures_required == 0 {
-                return (false, verify_codes::R_MALFORMED);
-            }
-            if sig.signers_bitmap == 0 {
-                return (false, verify_codes::R_MALFORMED);
-            }
-            if sig.signature == 0 || sig.signature >= CURVE_ORDER_Q() {
-                return (false, verify_codes::R_MALFORMED);
-            }
-            // `is_address_sized` is not redundant: a felt252 is wider than an
-            // Ethereum address, and hashing an oversized one would panic.
-            if sig.commitment == 0 || !is_address_sized(sig.commitment) {
-                return (false, verify_codes::R_MALFORMED);
-            }
-            // A provider bit counts as one signer, like a node bit, but an attestation carries at
-            // most one (a source names one provider). Bits 64..255 are the provider bits.
-            if bitmap::has_several_bits(provider_bits(sig.signers_bitmap)) {
-                return (false, verify_codes::R_BAD_QUORUM);
-            }
-            if bitmap::pop_count(sig.signers_bitmap) < payload.signatures_required.into() {
-                return (false, verify_codes::R_MALFORMED);
+            // Cheapest first: calldata only, then storage, then hashing and the curve.
+            let code = check_format(attestation);
+            if code != verify_codes::R_OK {
+                return (false, code);
             }
 
-            // 2. Freshness. The caller opts in with a non-zero `max_age` and
-            // picks a window wide enough to absorb sequencer clock drift.
-            // `timestamp` is unix milliseconds; every clock comparison below is
-            // in seconds, on its floor.
-            let ts_sec = payload.timestamp / MILLIS_PER_SECOND;
+            // The caller opts in with a non-zero `max_age` and picks a window wide enough to absorb
+            // sequencer clock drift. `timestamp` is unix milliseconds; every clock comparison is in
+            // seconds, on its floor.
+            let ts = attestation.payload.timestamp / MILLIS_PER_SECOND;
             if max_age != 0 {
                 let now = get_block_timestamp();
-                if ts_sec > now {
+                if ts > now {
                     return (false, verify_codes::R_MALFORMED);
                 }
-                if now - ts_sec > max_age {
+                if now - ts > max_age {
                     return (false, verify_codes::R_STALE);
                 }
             }
 
-            // 3. Registry version must exist and be usable at this timestamp.
-            let entry = self.registry_entries.read(payload.registry_version);
-            if !entry.exists {
-                return (false, verify_codes::R_BAD_REGISTRY_VERSION);
-            }
-            if ts_sec < entry.activates_at {
-                return (false, verify_codes::R_NOT_YET_ACTIVE);
-            }
-            if !entry.is_latest {
-                // `exists && !is_latest` implies a successor was published, so
-                // `registry_version + 1` cannot overflow.
-                let successor = self.registry_entries.read(payload.registry_version + 1);
-                if successor.exists {
-                    // Widened so the deadline cannot overflow u64.
-                    let deadline: u128 = successor.activates_at.into() + PREVIOUS_GRACE.into();
-                    if ts_sec.into() > deadline {
-                        return (false, verify_codes::R_VERSION_EXPIRED);
-                    }
-                }
-            }
-
-            // 4. Plain-sum coalition key over the signers. Any quorum of live
-            // slots verifies; a set bit past the last slot or on a hole names no
-            // node, and a provider bit with no key at this version names no
-            // provider: either is the bitmap's only bound check.
-            let (agg, vacant) = self
-                ._aggregate_point(payload.registry_version, entry.keys_version, sig.signers_bitmap);
-            if vacant {
-                return (false, verify_codes::R_BAD_QUORUM);
-            }
-            let agg_point = match agg {
-                Option::None => { return (false, verify_codes::R_BAD_AGGREGATE); },
-                Option::Some(p) => p,
-            };
-            let (agg_x, agg_y) = ec::coords(agg_point);
-            // The sum reached the point at infinity — a signer set containing a
-            // key and its negation. Both are registrable, since they have
-            // different Ethereum addresses.
-            if agg_x == 0 && agg_y == 0 {
-                return (false, verify_codes::R_BAD_AGGREGATE);
-            }
-
-            // 5. Aggregate Schnorr verification over the reconstructed message.
-            let message = construct_message(payload, sig.signers_bitmap);
-            let valid = schnorr::verify_trusted_point(
-                agg_point, message, sig.signature, sig.commitment,
-            );
-            if !valid {
-                return (false, verify_codes::R_BAD_SIGNATURE);
-            }
-
-            (true, verify_codes::R_OK)
+            let code = self._check_round(attestation, ts);
+            (code == verify_codes::R_OK, code)
         }
 
         fn verify_provenance(
@@ -396,13 +309,7 @@ pub mod Verifier {
             if !ok {
                 return (false, code);
             }
-            // `verify` passed, so there is at most one provider bit, and it names a live key.
-            let providers = provider_bits(attestation.signature.signers_bitmap);
-            if providers == 0 {
-                return (false, verify_codes::R_PROVIDER_ABSENT);
-            }
-            let (known, id) = self
-                ._provider_id_in(attestation.payload.registry_version, provider_slot_of(providers));
+            let (known, id) = self.provider_of(attestation.signature.provider_key_id);
             if known && id == provider_id {
                 (true, verify_codes::R_OK)
             } else {
@@ -410,290 +317,149 @@ pub mod Verifier {
             }
         }
 
-        fn add_node(ref self: ContractState, compressed_pubkey: ByteArray, pop: SchnorrProof) {
-            self._only_protocol_admin();
-
-            let (px, py) = ec::decompress(@compressed_pubkey);
-            assert(!(px == 0 && py == 0), 'Invalid public key');
-            let node = ec::point_eth_address(px, py);
-            assert(node != 0, 'Zero address');
-
-            // Eligibility before the proof: verifying a PoP costs two scalar
-            // multiplications, and there is no point paying for one to then
-            // reject a duplicate. An address that has ever been registered is
-            // never reusable, so a removed node must rotate keys to rejoin. A key is a node or
-            // a provider, never both.
-            assert(
-                self.node_status.read(node) == NODE_NEVER
-                    && self.provider_records.read(node).status == NODE_NEVER,
-                'Node not eligible',
-            );
-
-            let version = self.registry_version.read();
-            let entry = self.registry_entries.read(version);
-            let count = entry.node_count;
-            let keys = entry.keys_version;
-
-            // A hole is reusable, so a full table only refuses when all 64 slots are live.
-            let new_slot = self._first_free_slot_below(keys, count, NODE_SLOTS);
-            assert(new_slot <= NODE_SLOTS, 'Max nodes reached');
-
-            self._verify_pop(px, py, @compressed_pubkey, POP_DOMAIN(), pop);
-            let new_count = if new_slot > count {
-                count + 1
-            } else {
-                count
-            };
-
-            let (agg_x, agg_y) = self._aggregate_plus(keys, px, py);
-
-            let new_version = version + 1;
-            self._copy_nodes_forward(keys, new_version, count, 0);
-            self.key_x.write(slot(new_version, 0), agg_x);
-            self.key_y.write(slot(new_version, 0), agg_y);
-            self.key_x.write(slot(new_version, new_slot), px);
-            self.key_y.write(slot(new_version, new_slot), py);
-            self.node_indexes.write(node, new_slot);
-            self.node_status.write(node, NODE_ACTIVE);
-
-            self._publish_registry_transition(version, new_count, new_version);
-
-            self
-                .emit(
-                    Event::LogNodeAdded(
-                        LogNodeAdded { node, index: new_slot - 1, registry_version: new_version },
-                    ),
-                );
-        }
-
-        /// `index` is the node's 0-based slot in the current version and is
-        /// required as a witness: the caller must name the slot it believes the
-        /// node occupies. Slots are stable, so the witness guards against a
-        /// stale client naming the wrong node rather than against a swap.
-        fn remove_node(ref self: ContractState, node: felt252, index: u32) {
-            self._only_protocol_admin();
-
-            assert(self.node_status.read(node) == NODE_ACTIVE, 'Node not eligible');
-
-            let version = self.registry_version.read();
-            let entry = self.registry_entries.read(version);
-            let count = entry.node_count;
-            let keys = entry.keys_version;
-            assert(count != 0 && index < count, 'Index witness mismatch');
-
-            let node_slot = index + 1;
-            let px = self.key_x.read(slot(keys, node_slot));
-            let py = self.key_y.read(slot(keys, node_slot));
-            assert(ec::point_eth_address(px, py) == node, 'Index witness mismatch');
-
-            let new_count = self._publish_hole(keys, version + 1, count, node_slot, px, py);
-            self.node_indexes.write(node, 0);
-            self.node_status.write(node, NODE_RETIRED);
-
-            self._publish_registry_transition(version, new_count, version + 1);
-
-            self
-                .emit(
-                    Event::LogNodeRemoved(
-                        LogNodeRemoved { node, old_index: index, registry_version: version + 1 },
-                    ),
-                );
-        }
-
-        fn add_provider(
-            ref self: ContractState,
-            provider_slot: u32,
-            compressed_pubkey: ByteArray,
-            pop: SchnorrProof,
-            id: u32,
-        ) {
-            self._only_protocol_admin();
-            check_provider_slot(provider_slot);
-
-            let (px, py) = ec::decompress(@compressed_pubkey);
-            assert(!(px == 0 && py == 0), 'Invalid public key');
-            let key = ec::point_eth_address(px, py);
-            assert(key != 0, 'Zero address');
-            assert(
-                self.node_status.read(key) == NODE_NEVER
-                    && self.provider_records.read(key).status == NODE_NEVER,
-                'Provider not eligible',
-            );
-            assert(!self.provider_id_used.read(id), 'Provider id taken');
-
-            let head = self.provider_heads.read(provider_slot);
-            let held = head.x != 0;
-            assert(!held || head.span.to_version != 0, 'Provider slot taken');
-
-            self._verify_pop(px, py, @compressed_pubkey, PROVIDER_POP_DOMAIN(), pop);
-
-            // The new version keeps the node table; the key signs from it on.
-            let version = self.registry_version.read();
-            let entry = self.registry_entries.read(version);
-            let new_version = version + 1;
-            if held {
-                let len = self.provider_history_len.read(provider_slot);
-                self.provider_history.write(slot(provider_slot, len), head);
-                self.provider_history_len.write(provider_slot, len + 1);
-            }
-            self
-                .provider_heads
-                .write(
-                    provider_slot,
-                    ProviderKey {
-                        x: px,
-                        y: py,
-                        span: KeySpan { id, from_version: new_version, to_version: 0 },
-                    },
-                );
-            self.provider_records.write(key, ProviderRecord { status: NODE_ACTIVE, id });
-            self.provider_id_used.write(id, true);
-
-            self._publish_registry_transition(version, entry.node_count, entry.keys_version);
-
-            self
-                .emit(
-                    Event::LogProviderAdded(
-                        LogProviderAdded {
-                            key, id, slot: provider_slot, registry_version: new_version,
-                        },
-                    ),
-                );
-        }
-
-        fn remove_provider(ref self: ContractState, provider_slot: u32) {
-            self._only_protocol_admin();
-            check_provider_slot(provider_slot);
-
-            let mut head = self.provider_heads.read(provider_slot);
-            assert(head.x != 0 && head.span.to_version == 0, 'Provider not found');
-            let key = ec::point_eth_address(head.x, head.y);
-            let id = head.span.id;
-
-            // The record stays: versions before the new one still resolve the slot to this key.
-            let version = self.registry_version.read();
-            let entry = self.registry_entries.read(version);
-            head
-                .span =
-                    KeySpan { id, from_version: head.span.from_version, to_version: version + 1 };
-            self.provider_heads.write(provider_slot, head);
-            self.provider_records.write(key, ProviderRecord { status: NODE_RETIRED, id });
-
-            self._publish_registry_transition(version, entry.node_count, entry.keys_version);
-
-            self
-                .emit(
-                    Event::LogProviderRemoved(
-                        LogProviderRemoved {
-                            key, id, slot: provider_slot, registry_version: version + 1,
-                        },
-                    ),
-                );
-        }
-
-        fn transfer_protocol_admin(ref self: ContractState, new_protocol_admin: ContractAddress) {
-            self._only_protocol_admin();
-            assert(new_protocol_admin.into() != 0_felt252, 'Zero admin');
-            let previous_admin = self.protocol_admin.read();
-            self.protocol_admin.write(new_protocol_admin);
-            self
-                .emit(
-                    Event::LogProtocolAdminTransferred(
-                        LogProtocolAdminTransferred {
-                            previous_admin, new_admin: new_protocol_admin,
-                        },
-                    ),
-                );
-        }
-
         fn get_registry_version(self: @ContractState) -> u32 {
             self.registry_version.read()
         }
 
-        fn is_node(self: @ContractState, node: felt252) -> bool {
-            self.node_status.read(node) == NODE_ACTIVE
-        }
-
-        fn get_node_status(self: @ContractState, node: felt252) -> u8 {
-            self.node_status.read(node)
-        }
-
         fn get_total_nodes(self: @ContractState) -> u32 {
-            self.registry_entries.read(self.registry_version.read()).node_count
+            self.registry_entries.read(self.registry_version.read()).slot_count
         }
 
-        fn get_provider_status(self: @ContractState, key: felt252) -> u8 {
-            self.provider_records.read(key).status
+        fn get_registry_root(self: @ContractState, registry_version: u32) -> u256 {
+            self._existing_entry(registry_version);
+            self.registry_roots.read(registry_version)
         }
 
-        fn provider_id_of_key(self: @ContractState, key: felt252) -> (bool, u32) {
-            self._provider_id_of(key)
+        fn get_node_key(self: @ContractState, registry_version: u32, slot: u32) -> PublicKey {
+            self._existing_entry(registry_version);
+            self._node_key(registry_version, slot)
         }
 
-        fn provider_id_at(
-            self: @ContractState, registry_version: u32, provider_slot: u32,
-        ) -> (bool, u32) {
-            assert(self.registry_entries.read(registry_version).exists, 'Invalid registry version');
-            assert(provider_slot < PROVIDER_SLOTS, 'Invalid provider slot');
-            self._provider_id_in(registry_version, provider_slot)
-        }
-
-        fn get_aggregate_key(self: @ContractState) -> (u256, u256) {
-            let keys = self.registry_entries.read(self.registry_version.read()).keys_version;
-            (self.key_x.read(slot(keys, 0)), self.key_y.read(slot(keys, 0)))
-        }
-
-        /// 0-based slot; check `is_node` to distinguish slot 0 from "not registered".
-        fn get_node_index(self: @ContractState, node: felt252) -> u32 {
-            let stored = self.node_indexes.read(node);
-            if stored == 0 {
-                return 0;
-            }
-            stored - 1
+        fn get_min_signatures(self: @ContractState, registry_version: u32) -> u8 {
+            self._existing_entry(registry_version).min_signatures
         }
 
         fn get_activates_at(self: @ContractState, registry_version: u32) -> (u64, bool) {
             let entry = self.registry_entries.read(registry_version);
-            (entry.activates_at, entry.exists)
+            (entry.published_at, entry.exists)
         }
 
-        fn get_protocol_admin(self: @ContractState) -> ContractAddress {
-            self.protocol_admin.read()
+        fn is_node(self: @ContractState, node: felt252) -> bool {
+            let version = self.registry_version.read();
+            let end = self.registry_entries.read(version).slot_count;
+            let mut slot: u32 = 0;
+            loop {
+                if slot == end {
+                    break false;
+                }
+                let key = self._node_key(version, slot);
+                if !registry_sync::is_empty(key) && ec::point_eth_address(key.x, key.y) == node {
+                    break true;
+                }
+                slot += 1;
+            }
+        }
+
+        fn provider_of(self: @ContractState, key_id: u32) -> (bool, u32) {
+            let record = self.provider_records.read(key_id);
+            (record.active_from != 0, record.member_id)
+        }
+
+        fn get_provider_key(self: @ContractState, key_id: u32) -> (u32, u64, u64, PublicKey) {
+            let record = self.provider_records.read(key_id);
+            assert(record.active_from != 0, 'UnknownProviderKey');
+            (
+                record.member_id,
+                record.active_from,
+                record.revoked_at,
+                self.provider_keys.read(key_id),
+            )
         }
     }
 
-    /// Bits 64..255 of the signers bitmap, shifted down: bit `p` is provider slot `p`.
-    fn provider_bits(signers_bitmap: u256) -> u256 {
-        u256 {
-            low: signers_bitmap.low / TWO_POW_64 + (signers_bitmap.high % TWO_POW_64) * TWO_POW_64,
-            high: signers_bitmap.high / TWO_POW_64,
+    #[abi(embed_v0)]
+    impl RegistryMirrorImpl of IRegistryMirror<ContractState> {
+        fn sync_nodes(
+            ref self: ContractState, attestation: Attestation, preimages: Array<ByteArray>,
+        ) {
+            let version = self.registry_version.read();
+            let entry = self.registry_entries.read(version);
+
+            // Everything about the signature, before anything of the batch is read. It is checked
+            // with the node table of this mirror's version, although the attestation is stamped
+            // with a later one.
+            let ts = self
+                ._require_sync_attestation(attestation, self.config.registry_source_id.read());
+            require_floor(attestation, entry);
+            require_ok(self._check_signature(attestation, version, ts));
+
+            assert(preimages.len() != 0, 'EmptyBatch');
+            let before = self._node_table(version);
+            let (after, root) = self._apply_preimages(before, preimages.span(), version, entry);
+            assert(
+                attestation.payload.registry_version == self.registry_version.read(),
+                'WrongVersion',
+            );
+            assert(attestation.payload.value == root, 'RootMismatch');
+
+            // The batch may not change the key of anyone who signed for it.
+            let mut bits = attestation.signature.node_bitmap;
+            let mut slot: u32 = 0;
+            while bits != 0 {
+                if bits % 2 == 1 {
+                    assert(*before.at(slot) == *after.at(slot), 'SignerNotShared');
+                }
+                bits = bits / 2;
+                slot += 1;
+            }
+        }
+
+        fn sync_providers(
+            ref self: ContractState, attestation: Attestation, entries: Array<ByteArray>,
+        ) {
+            let ts = self
+                ._require_sync_attestation(attestation, self.config.provider_log_source_id.read());
+            // An ordinary round over a version this mirror holds, and the floor.
+            let entry = self.registry_entries.read(attestation.payload.registry_version);
+            if !entry.exists {
+                reject(verify_codes::R_BAD_REGISTRY_VERSION);
+            }
+            require_floor(attestation, entry);
+            require_ok(self._check_round(attestation, ts));
+
+            assert(entries.len() != 0, 'EmptyBatch');
+            let root = self._apply_entries(self.provider_log_root.read(), entries.span());
+            assert(attestation.payload.value == root, 'RootMismatch');
+            self._store_log(root, self.provider_log_entries.read() + entries.len());
+        }
+
+        fn get_mirror_config(self: @ContractState) -> MirrorConfig {
+            self.config.read()
+        }
+
+        fn get_provider_log(self: @ContractState) -> (u32, u256) {
+            (self.provider_log_entries.read(), self.provider_log_root.read())
         }
     }
 
-    /// Panics unless `provider_slot` is a slot a key may hold: `1..191`. Slot 0 is reserved
-    /// for the Molpha signer.
-    fn check_provider_slot(provider_slot: u32) {
-        assert(provider_slot != 0 && provider_slot < PROVIDER_SLOTS, 'Invalid provider slot');
+    /// Packs `(version, node slot)` into one felt storage key.
+    fn slot_key(version: u32, slot: u32) -> felt252 {
+        let v: felt252 = version.into();
+        v * SLOT_STRIDE + slot.into()
     }
 
-    /// The provider slot of the one set bit in `providers` (the bitmap's bits 64..255,
-    /// shifted down).
-    fn provider_slot_of(providers: u256) -> u32 {
-        if providers.low != 0 {
-            bitmap::single_bit_index(providers.low)
-        } else {
-            128 + bitmap::single_bit_index(providers.high)
-        }
-    }
-
-    /// message = keccak256("MOLPHA_MESSAGE_V1" ‖ value ‖ sourceId ‖
-    ///                     u32(registryVersion) ‖ u8(signaturesRequired) ‖
-    ///                     u64(timestamp, unix ms) ‖ signersBitmap)
+    /// message = keccak256("MOLPHA_MESSAGE_V2" hash ‖ value ‖ source_id ‖ u32
+    /// registry_version ‖
+    ///                     u8 signatures_required ‖ u64 timestamp (unix ms) ‖ u64 node_bitmap
+    ///                     ‖
+    ///                     u32 provider_key_id)
     ///
-    /// 141-byte preimage. Field order and the narrow widths are shared with
-    /// `VerifierLib.constructMessage`, `compute_message_hash` and the Go node
-    /// client's `buildMessage`; changing either breaks every chain at once.
-    fn construct_message(payload: AttestationPayload, signers_bitmap: u256) -> u256 {
+    /// 121-byte preimage. Field order and the narrow widths are shared with
+    /// `VerifierLib.constructMessage`, `compute_message_hash` (Rust) and the Go node client;
+    /// changing either breaks every chain at once.
+    fn construct_message(
+        payload: AttestationPayload, node_bitmap: u64, provider_key_id: u32,
+    ) -> u256 {
         let mut buf: ByteArray = "";
         append_u256_be(ref buf, MESSAGE_PREFIX());
         append_u256_be(ref buf, payload.value);
@@ -701,306 +467,346 @@ pub mod Verifier {
         append_u32_be(ref buf, payload.registry_version);
         append_u8_be(ref buf, payload.signatures_required);
         append_u64_be(ref buf, payload.timestamp);
-        append_u256_be(ref buf, signers_bitmap);
+        append_u64_be(ref buf, node_bitmap);
+        append_u32_be(ref buf, provider_key_id);
         keccak_bytes(@buf)
+    }
+
+    /// What the calldata alone can tell: a well-formed signature and the ordinary quorum rule.
+    fn check_format(attestation: Attestation) -> u8 {
+        let required = attestation.payload.signatures_required;
+        let sig = attestation.signature;
+        if required == 0 || sig.node_bitmap == 0 {
+            return verify_codes::R_MALFORMED;
+        }
+        if sig.signature == 0 || sig.signature >= CURVE_ORDER_Q() {
+            return verify_codes::R_MALFORMED;
+        }
+        // `is_address_sized` is not redundant: a felt252 is wider than an Ethereum address, and
+        // hashing an oversized one would panic.
+        if sig.commitment == 0 || !is_address_sized(sig.commitment) {
+            return verify_codes::R_MALFORMED;
+        }
+        // The provider counts as one signer, like a node.
+        let mut signers = bitmap::pop_count(sig.node_bitmap);
+        if sig.provider_key_id != 0 {
+            signers += 1;
+        }
+        if signers < required.into() {
+            return verify_codes::R_MALFORMED;
+        }
+        verify_codes::R_OK
+    }
+
+    fn active_at(record: ProviderRecord, ts: u64) -> bool {
+        record.active_from <= ts && (record.revoked_at == 0 || ts < record.revoked_at)
+    }
+
+    fn reject(code: u8) {
+        core::panics::panic(array!['AttestationRejected', code.into()])
+    }
+
+    fn require_ok(code: u8) {
+        if code != verify_codes::R_OK {
+            reject(code);
+        }
+    }
+
+    /// Enough node signers for the live nodes of `entry`, whose keys check the signature.
+    fn require_floor(attestation: Attestation, entry: RegistryEntry) {
+        assert(
+            entry.live_nodes >= MIN_SIGNATURES_FLOOR.into()
+                && bitmap::pop_count(
+                    attestation.signature.node_bitmap,
+                ) >= registry_sync::sync_floor(entry.live_nodes),
+            'BelowSyncFloor',
+        );
     }
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
-        fn _only_protocol_admin(self: @ContractState) {
-            assert(get_caller_address() == self.protocol_admin.read(), 'Not protocol admin');
+        /// Everything about a well-formed round that does not depend on this chain's clock: its
+        /// version is held here and accepted rounds at `ts`, its threshold is allowed, and the
+        /// signature is valid. Returns a code and never panics.
+        fn _check_round(self: @ContractState, attestation: Attestation, ts: u64) -> u8 {
+            let version = attestation.payload.registry_version;
+            let entry = self.registry_entries.read(version);
+            if !entry.exists {
+                return verify_codes::R_BAD_REGISTRY_VERSION;
+            }
+            if ts < entry.published_at {
+                return verify_codes::R_NOT_YET_ACTIVE;
+            }
+            if !entry.is_latest {
+                // A superseded version always has a stored successor, so `version + 1` exists.
+                let successor = self.registry_entries.read(version + 1);
+                // Widened so the end cannot overflow u64.
+                let end: u128 = successor.published_at.into() + REGISTRY_GRACE_SECONDS.into();
+                if ts.into() > end {
+                    return verify_codes::R_VERSION_EXPIRED;
+                }
+            }
+            if attestation.payload.signatures_required < entry.min_signatures {
+                return verify_codes::R_BAD_QUORUM;
+            }
+            self._check_signature(attestation, version, ts)
         }
 
-        /// Common transition tail: stamps activation, retires the predecessor's
-        /// `is_latest` flag and advances the version. Every mutation ends here.
-        /// `keys_version` is where the new version's node table lives.
-        fn _publish_registry_transition(
-            ref self: ContractState, previous_version: u32, node_count: u32, keys_version: u32,
-        ) {
-            let new_version = previous_version + 1;
-            let activates_at = get_block_timestamp();
+        /// The aggregate signature over the ordinary message, with the node keys of `version`.
+        /// Returns a code and never panics.
+        fn _check_signature(
+            self: @ContractState, attestation: Attestation, version: u32, ts: u64,
+        ) -> u8 {
+            let sig = attestation.signature;
+            let mut sum: Option<Secp256k1Point> = Option::None;
+            // A stored key that is not a point. Solana admits none; it is a code rather than a
+            // panic so that `verify` stays total. A vacant slot is reported first, as on the EVM.
+            let mut not_a_point = false;
 
-            let mut previous = self.registry_entries.read(previous_version);
-            previous.is_latest = false;
-            self.registry_entries.write(previous_version, previous);
+            if sig.provider_key_id != 0 {
+                let record = self.provider_records.read(sig.provider_key_id);
+                // An unknown key reads as zeros.
+                if record.active_from == 0 || !active_at(record, ts) {
+                    return verify_codes::R_BAD_QUORUM;
+                }
+                let key = self.provider_keys.read(sig.provider_key_id);
+                sum = ec::new_point(key.x, key.y);
+                not_a_point = sum.is_none();
+            }
 
-            self
-                .registry_entries
-                .write(
-                    new_version,
-                    RegistryEntry {
-                        exists: true, is_latest: true, node_count, activates_at, keys_version,
-                    },
+            let mut bits = sig.node_bitmap;
+            let mut slot: u32 = 0;
+            while bits != 0 {
+                if bits % 2 == 1 {
+                    let key = self._node_key(version, slot);
+                    // `new_point(0, 0)` is the point at infinity, so an empty slot has to be caught
+                    // first. This is the bitmap's only bound check.
+                    if registry_sync::is_empty(key) {
+                        return verify_codes::R_BAD_QUORUM;
+                    }
+                    match ec::new_point(key.x, key.y) {
+                        Option::None => { not_a_point = true; },
+                        Option::Some(point) => {
+                            sum =
+                                Option::Some(
+                                    match sum {
+                                        Option::None => point,
+                                        Option::Some(acc) => ec::add(acc, point),
+                                    },
+                                );
+                        },
+                    }
+                }
+                bits = bits / 2;
+                slot += 1;
+            }
+            if not_a_point {
+                return verify_codes::R_BAD_AGGREGATE;
+            }
+            // `check_format` made sure some bit is set.
+            let key = sum.unwrap();
+            let (x, y) = ec::coords(key);
+            // The sum is the point at infinity: the signers hold a key and its negation.
+            if x == 0 && y == 0 {
+                return verify_codes::R_BAD_AGGREGATE;
+            }
+
+            let message = construct_message(
+                attestation.payload, sig.node_bitmap, sig.provider_key_id,
+            );
+            if !schnorr::verify_trusted_point(key, message, sig.signature, sig.commitment) {
+                return verify_codes::R_BAD_SIGNATURE;
+            }
+            verify_codes::R_OK
+        }
+
+        /// What both kinds of batch require before the signature is checked: the pinned source,
+        /// this chain's age limit, a well-formed signature, and the Molpha signer. Returns the
+        /// attestation's time in seconds.
+        fn _require_sync_attestation(
+            self: @ContractState, attestation: Attestation, source_id: u256,
+        ) -> u64 {
+            assert(attestation.payload.source_id == source_id, 'WrongSource');
+            let ts = attestation.payload.timestamp / MILLIS_PER_SECOND;
+            let now = get_block_timestamp();
+            assert(ts <= now, 'AttestationFromFuture');
+            assert(now - ts <= self.config.max_age.read(), 'AttestationTooOld');
+            require_ok(check_format(attestation));
+
+            let key_id = attestation.signature.provider_key_id;
+            // An unknown key reads as member 0; `_check_signature` refuses it.
+            assert(
+                key_id != 0 && self.provider_records.read(key_id).member_id == MOLPHA_SIGNER_ID,
+                'MolphaSignatureMissing',
+            );
+            ts
+        }
+
+        /// The key in node slot `slot` at `version`; zeros when it is empty or past the last slot.
+        fn _node_key(self: @ContractState, version: u32, slot: u32) -> PublicKey {
+            let mut at = self.node_heads.read(slot);
+            while at > version {
+                at = self.node_previous.read(slot_key(at, slot));
+            }
+            self.node_keys.read(slot_key(at, slot))
+        }
+
+        /// All 64 slots of `version`.
+        fn _node_table(self: @ContractState, version: u32) -> Span<PublicKey> {
+            let mut table: Array<PublicKey> = array![];
+            while table.len() < NODE_SLOTS {
+                table.append(self._node_key(version, table.len()));
+            }
+            table.span()
+        }
+
+        /// Records that `version` put `key` in `slot`. Once per version and slot.
+        fn _write_node(ref self: ContractState, version: u32, slot: u32, key: PublicKey) {
+            let at = slot_key(version, slot);
+            self.node_previous.write(at, self.node_heads.read(slot));
+            self.node_heads.write(slot, version);
+            // An unwritten entry already reads as an empty slot.
+            if !registry_sync::is_empty(key) {
+                self.node_keys.write(at, key);
+            }
+        }
+
+        /// Applies the preimages on top of `version` and stores every version they lead to. Returns
+        /// the last version's table and root.
+        fn _apply_preimages(
+            ref self: ContractState,
+            mut table: Span<PublicKey>,
+            mut preimages: Span<ByteArray>,
+            mut version: u32,
+            mut entry: RegistryEntry,
+        ) -> (Span<PublicKey>, u256) {
+            let mut root = self.registry_roots.read(version);
+            let mut keys_hash = registry_sync::node_keys_hash(table);
+            while let Option::Some(bytes) = preimages.pop_front() {
+                let preimage = registry_sync::parse_preimage(
+                    bytes, table, version, entry.published_at, entry.min_signatures,
                 );
-            self.registry_version.write(new_version);
+                entry.is_latest = false;
+                self.registry_entries.write(version, entry);
 
+                version = preimage.version;
+                let mut writes = preimage.writes.span();
+                if writes.len() != 0 {
+                    table = registry_sync::apply_writes(table, writes).span();
+                    keys_hash = registry_sync::node_keys_hash(table);
+                    let (slot_count, live_nodes) = registry_sync::count_nodes(table);
+                    entry.slot_count = slot_count;
+                    entry.live_nodes = live_nodes;
+                    while let Option::Some(write) = writes.pop_front() {
+                        let (slot, key) = *write;
+                        self._write_node(version, slot, key);
+                    }
+                }
+                entry.is_latest = true;
+                entry.min_signatures = preimage.min_signatures;
+                entry.published_at = preimage.published_at;
+                root =
+                    registry_sync::registry_root(
+                        root, version, entry.published_at, entry.min_signatures, keys_hash,
+                    );
+                self._store_version(version, root, entry);
+            }
+            self.registry_version.write(version);
+            (table, root)
+        }
+
+        fn _store_version(ref self: ContractState, version: u32, root: u256, entry: RegistryEntry) {
+            self.registry_entries.write(version, entry);
+            self.registry_roots.write(version, root);
             self
                 .emit(
-                    Event::RegistryAdvanced(
-                        RegistryAdvanced {
-                            registry_version: new_version, node_count, activates_at,
-                        },
-                    ),
-                );
-        }
-
-        /// Plain EC sum of the signers' public keys (the provider's first, then the nodes in
-        /// ascending bit order), returned as a curve point so the caller avoids an extra
-        /// coordinates → point round-trip. The 256-bit bitmap is walked as two
-        /// native `u128` halves to keep each shift on the cheaper width.
-        ///
-        /// The second return value is `true` when a set bit named no live key: a node
-        /// slot past the last slot or a hole, either of which reads as the zero pair, or
-        /// a provider slot with no key at `version`. That is the bitmap's only bound check.
-        /// `version` is the attestation's registry version (it picks the provider key) and
-        /// `keys_version` the version holding its node table.
-        ///
-        /// `None` means a stored coordinate pair was not on the curve, which
-        /// registration makes impossible — it is represented rather than
-        /// asserted only so that `verify` stays total.
-        fn _aggregate_point(
-            self: @ContractState, version: u32, keys_version: u32, signers_bitmap: u256,
-        ) -> (Option<Secp256k1Point>, bool) {
-            let mut ok = true;
-            let mut vacant = false;
-            let mut acc: Option<Secp256k1Point> = Option::None;
-            // The provider bits 64..255 hold one set bit at most (checked by `verify`): its key
-            // is the slot's record for `version`, not part of the node table.
-            let providers = provider_bits(signers_bitmap);
-            if providers != 0 {
-                match self._provider_key_at(provider_slot_of(providers), version) {
-                    Option::None => { return (Option::None, true); },
-                    Option::Some(record) => {
-                        match ec::new_point(record.x, record.y) {
-                            Option::None => { ok = false; },
-                            Option::Some(pt) => { acc = Option::Some(pt); },
-                        }
+                    RegistryAdvanced {
+                        registry_version: version, root, published_at: entry.published_at,
                     },
-                }
-            }
-            // Node bits 0..63 are dense, so they are walked bit by bit.
-            acc = self
-                ._accumulate_word(
-                    keys_version, signers_bitmap.low % TWO_POW_64, 0, acc, ref ok, ref vacant,
                 );
-            if !ok {
-                return (Option::None, vacant);
-            }
-            (acc, vacant)
         }
 
-        /// Adds every signer set in `word` into `acc`, walking it bit by bit. `base` is
-        /// the bit offset of `word`'s bit 0; bit `base + pos` is stored at index
-        /// `base + pos + 1`.
-        fn _accumulate_word(
-            self: @ContractState,
-            version: u32,
-            mut word: u128,
-            base: u32,
-            mut acc: Option<Secp256k1Point>,
-            ref ok: bool,
-            ref vacant: bool,
-        ) -> Option<Secp256k1Point> {
-            let mut pos: u32 = 0;
-            while word != 0 {
-                if word % 2 == 1 {
-                    let signer_slot = base + pos + 1;
-                    let x = self.key_x.read(slot(version, signer_slot));
-                    let y = self.key_y.read(slot(version, signer_slot));
-                    // `new_point(0, 0)` is accepted as the point at infinity, so a hole
-                    // has to be caught before it is parsed.
-                    if x == 0 && y == 0 {
-                        vacant = true;
-                    }
-                    match ec::new_point(x, y) {
-                        Option::None => { ok = false; },
-                        Option::Some(pt) => {
-                            acc = match acc {
-                                Option::None => Option::Some(pt),
-                                Option::Some(a) => Option::Some(ec::add(a, pt)),
-                            };
-                        },
-                    }
+        fn _store_log(ref self: ContractState, root: u256, entries: u32) {
+            self.provider_log_root.write(root);
+            self.provider_log_entries.write(entries);
+            self.emit(ProviderLogAdvanced { entries, root });
+        }
+
+        /// Applies provider log entries after checking everything section 3 requires of them.
+        /// Returns the log root after the last.
+        fn _apply_entries(
+            ref self: ContractState, mut root: u256, mut entries: Span<ByteArray>,
+        ) -> u256 {
+            while let Option::Some(bytes) = entries.pop_front() {
+                match registry_sync::parse_entry(bytes) {
+                    ProviderEntry::Add((key_id, active_from, member_id, key)) => self
+                        ._add_provider_key(key_id, active_from, member_id, key),
+                    ProviderEntry::Revoke((key_id, revoked_at)) => self
+                        ._revoke_provider_key(key_id, revoked_at),
                 }
-                word = word / 2;
-                pos += 1;
+                root = registry_sync::provider_log_root(root, bytes);
             }
-            acc
+            root
         }
 
-        /// The 1-based storage index of the lowest hole among the first `limit` slots of
-        /// `version`'s node table, else `min(count, limit) + 1`: the slot after the last when the
-        /// table is shorter than `limit`, or `limit + 1` (no room) when all `limit` are live.
-        fn _first_free_slot_below(
-            self: @ContractState, version: u32, count: u32, limit: u32,
-        ) -> u32 {
-            let end = if count < limit {
-                count
-            } else {
-                limit
-            };
-            let mut i: u32 = 1;
-            while i <= end {
-                if self.key_x.read(slot(version, i)) == 0 {
-                    break;
-                }
-                i += 1;
-            }
-            i
-        }
-
-        /// The running aggregate of `version` plus `(px, py)`. An aggregate of zero means no
-        /// live key yet (an empty registry, or one emptied by removals).
-        fn _aggregate_plus(self: @ContractState, version: u32, px: u256, py: u256) -> (u256, u256) {
-            let cx = self.key_x.read(slot(version, 0));
-            let cy = self.key_y.read(slot(version, 0));
-            if cx == 0 && cy == 0 {
-                (px, py)
-            } else {
-                ec::add_coords(cx, cy, px, py)
-            }
-        }
-
-        /// Writes `new_version`'s node table from `version`'s with storage index `key_slot`
-        /// (holding `(px, py)`) turned into a hole and the running aggregate reduced by that key,
-        /// and returns the new slot count, trailing holes trimmed. No other key moves. The caller
-        /// publishes the transition.
-        fn _publish_hole(
-            ref self: ContractState,
-            version: u32,
-            new_version: u32,
-            count: u32,
-            key_slot: u32,
-            px: u256,
-            py: u256,
-        ) -> u32 {
-            // New aggregate = old aggregate - removed key (zero point if it was the only live
-            // key, i.e. the aggregate is that very key).
-            let cx = self.key_x.read(slot(version, 0));
-            let cy = self.key_y.read(slot(version, 0));
-            let (agg_x, agg_y) = if cx == px && cy == py {
-                (0_u256, 0_u256)
-            } else {
-                let neg_py = crate::constants::FIELD_P() - py;
-                ec::add_coords(cx, cy, px, neg_py)
-            };
-
-            // The slot becomes a hole by not being copied; no other key moves.
-            self._copy_nodes_forward(version, new_version, count, key_slot);
-
-            // Trailing holes are trimmed so the table ends on a live key.
-            let mut new_count = count;
-            while new_count != 0 && self.key_x.read(slot(new_version, new_count)) == 0 {
-                new_count -= 1;
-            }
-
-            self.key_x.write(slot(new_version, 0), agg_x);
-            self.key_y.write(slot(new_version, 0), agg_y);
-            new_count
-        }
-
-        /// The provider id of the key that held provider slot `provider_slot` in `version`, or
-        /// `(false, 0)` when the slot held none then.
-        fn _provider_id_in(self: @ContractState, version: u32, provider_slot: u32) -> (bool, u32) {
-            match self._provider_key_at(provider_slot, version) {
-                Option::None => (false, 0),
-                Option::Some(record) => (true, record.span.id),
-            }
-        }
-
-        /// The key that signed at provider slot `provider_slot` in `version`, or `None` when the
-        /// slot held no key then. The head answers every version since it was added; an older
-        /// version walks back one history entry per key the slot held after it.
-        fn _provider_key_at(
-            self: @ContractState, provider_slot: u32, version: u32,
-        ) -> Option<ProviderKey> {
-            let mut record = self.provider_heads.read(provider_slot);
-            if record.x == 0 {
-                return Option::None;
-            }
-            if version < record.span.from_version {
-                let mut i = self.provider_history_len.read(provider_slot);
-                let mut found = false;
-                while i != 0 {
-                    i -= 1;
-                    let older = self.provider_history.read(slot(provider_slot, i));
-                    if older.span.from_version <= version {
-                        record = older;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    return Option::None;
-                }
-            }
-            if record.span.to_version != 0 && version >= record.span.to_version {
-                return Option::None;
-            }
-            Option::Some(record)
-        }
-
-        /// `(true, id)` for a key ever registered as a provider, else `(false, 0)`.
-        fn _provider_id_of(self: @ContractState, key: felt252) -> (bool, u32) {
-            let record = self.provider_records.read(key);
-            if record.status == NODE_NEVER {
-                return (false, 0);
-            }
-            (true, record.id)
-        }
-
-        /// Copies the live keys of slots `1..=count` from `from_version` to `to_version`,
-        /// except storage index `skip` (0 = none), which is left a hole. Historical
-        /// snapshots stay immutable.
-        ///
-        /// Holes are not written: `to_version` is new, and an unwritten entry already reads as
-        /// the zero pair. A slot is a hole exactly when its x is zero (see `key_x`). The reads stay
-        /// O(count) per node change (one x read per slot, plus a y read per live key, at most 64),
-        /// where the EVM writes one SSTORE2 blob. Provider keys are never copied.
-        fn _copy_nodes_forward(
-            ref self: ContractState, from_version: u32, to_version: u32, count: u32, skip: u32,
+        fn _add_provider_key(
+            ref self: ContractState, key_id: u32, active_from: u64, member_id: u32, key: PublicKey,
         ) {
-            let mut i: u32 = 1;
-            while i <= count {
-                if i != skip {
-                    let x = self.key_x.read(slot(from_version, i));
-                    if x != 0 {
-                        self.key_x.write(slot(to_version, i), x);
-                        self
-                            .key_y
-                            .write(slot(to_version, i), self.key_y.read(slot(from_version, i)));
-                    }
+            // Widened, so the last id of all has no successor instead of an overflow.
+            let next_id: u64 = self.provider_key_count.read().into() + 1;
+            assert(key_id.into() == next_id, 'KeyIdNotNext');
+            assert(active_from != 0, 'EntryWithoutTime');
+            assert(!registry_sync::is_empty(key), 'EmptyProviderKey');
+            assert(key_id != 1 || member_id == MOLPHA_SIGNER_ID, 'MolphaSignerMissing');
+
+            self.provider_key_count.write(key_id);
+            self
+                .provider_records
+                .write(key_id, ProviderRecord { member_id, active_from, revoked_at: 0 });
+            self.provider_keys.write(key_id, key);
+            if member_id == MOLPHA_SIGNER_ID {
+                let count = self.molpha_key_count.read();
+                self.molpha_key_ids.write(count, key_id);
+                self.molpha_key_count.write(count + 1);
+            }
+            self.emit(ProviderKeyAdded { key_id, member_id, active_from });
+        }
+
+        fn _revoke_provider_key(ref self: ContractState, key_id: u32, revoked_at: u64) {
+            assert(revoked_at != 0, 'EntryWithoutTime');
+            let mut record = self.provider_records.read(key_id);
+            assert(record.active_from != 0 && record.revoked_at == 0, 'KeyNotRevocable');
+            let member_id = record.member_id;
+            assert(
+                member_id != MOLPHA_SIGNER_ID || self._has_other_molpha_key(key_id, revoked_at),
+                'MolphaSignerMissing',
+            );
+
+            record.revoked_at = revoked_at;
+            self.provider_records.write(key_id, record);
+            self.emit(ProviderKeyRevoked { key_id, member_id, revoked_at });
+        }
+
+        /// Whether the Molpha signer has a key other than `key_id` that is active at `ts`. Newest
+        /// first: during a rotation that is the first one looked at.
+        fn _has_other_molpha_key(self: @ContractState, key_id: u32, ts: u64) -> bool {
+            let mut i = self.molpha_key_count.read();
+            loop {
+                if i == 0 {
+                    break false;
                 }
-                i += 1;
+                i -= 1;
+                let other = self.molpha_key_ids.read(i);
+                if other != key_id && active_at(self.provider_records.read(other), ts) {
+                    break true;
+                }
             }
         }
 
-        /// digest = keccak256(domain ‖ contractAddress ‖ compressedPubKey), verified with
-        /// the defensive Schnorr check. `domain` is `POP_DOMAIN` for a node and
-        /// `PROVIDER_POP_DOMAIN` for a provider, so neither proof stands in for the other.
-        ///
-        /// Binds the proof to this deployment so a PoP cannot be replayed onto
-        /// another chain's verifier. NOTE: the EVM contract hashes
-        /// `address(this)` as 20 bytes; here the StarkNet contract address is
-        /// hashed as 32 bytes, because a StarkNet address is a felt and does not
-        /// fit 20. PoP is registration-only and never part of `verify`, so this
-        /// divergence does not affect cross-chain payload verification.
-        fn _verify_pop(
-            self: @ContractState,
-            px: u256,
-            py: u256,
-            comp: @ByteArray,
-            domain: u256,
-            pop: SchnorrProof,
-        ) {
-            let mut buf: ByteArray = "";
-            append_u256_be(ref buf, domain);
-            let addr_felt: felt252 = get_contract_address().into();
-            append_u256_be(ref buf, addr_felt.into());
-            buf.append(comp);
-            let digest = keccak_bytes(@buf);
-            let valid = schnorr::verify(px, py, digest, pop.signature, pop.commitment);
-            assert(valid, 'Invalid PoP');
+        fn _existing_entry(self: @ContractState, version: u32) -> RegistryEntry {
+            let entry = self.registry_entries.read(version);
+            assert(entry.exists, 'InvalidRegistryVersion');
+            entry
         }
     }
 }

@@ -12,7 +12,7 @@
 //! is mathematically identical: the EVM `ecrecover` recovers exactly that point.
 
 use starknet::secp256k1::Secp256k1Point;
-use crate::byte_utils::{append_address_be, append_u256_be, is_address_sized, keccak_bytes};
+use crate::byte_utils::{append_address_be, append_u256_be, keccak_bytes};
 use crate::constants::CURVE_ORDER_Q;
 use crate::secp256k1_utils as ec;
 
@@ -29,38 +29,9 @@ pub fn challenge(px: u256, parity: u8, message: u256, commitment: felt252) -> u2
     keccak_bytes(@buf) % CURVE_ORDER_Q()
 }
 
-/// Verifies a Schnorr signature for the public key at `(px, py)` without the
-/// defensive on-curve / range guards. Equivalent to
-/// `LibSchnorr.verifySignatureTrusted`. Caller must ensure `signature != 0`,
-/// `commitment` is non-zero and address-sized, and that `(px, py)` is a valid
-/// curve point.
-pub fn verify_trusted(
-    px: u256, py: u256, message: u256, signature: u256, commitment: felt252,
-) -> bool {
-    verify_trusted_point(ec::new_point(px, py).unwrap(), message, signature, commitment)
-}
-
-/// Defensive Schnorr verification with the same guards as
-/// `LibSchnorr.verifySignature` (used for proof-of-possession at registration):
-/// rejects zero signature/commitment, off-curve keys, and `s >= Q`.
-pub fn verify(px: u256, py: u256, message: u256, signature: u256, commitment: felt252) -> bool {
-    if signature == 0 || commitment == 0 || !is_address_sized(commitment) {
-        return false;
-    }
-    match ec::new_point(px, py) {
-        Option::None => false,
-        Option::Some(_) => {
-            if signature >= CURVE_ORDER_Q() {
-                return false;
-            }
-            verify_trusted(px, py, message, signature, commitment)
-        },
-    }
-}
-
-/// Verifies a Schnorr signature for an already-constructed point. This is the
-/// canonical implementation; the coordinate-based `verify_trusted` is a thin
-/// wrapper that reconstructs the point.
+/// Verifies a Schnorr signature for the public key `p`, without range guards. Equivalent to
+/// `LibSchnorr.verifySignatureTrusted`. Caller must ensure that `0 < signature < Q` and that
+/// `commitment` is non-zero and address-sized.
 ///
 /// Computes `T = s·G − e·P` as `s·G + (Q − e)·P`. Folding the negation into the
 /// scalar lets us reuse `p` directly for the scalar-mul and skips a point
