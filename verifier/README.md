@@ -116,6 +116,6 @@ snforge test bench_verify_5_signers --gas-report
 
 Current numbers live in the repo README, so there is one place to update when they move.
 
-Requires Scarb 2.18 and `snforge` 0.64 (the README figures were taken with 0.65, which reads about 0.6% higher). Stay on Scarb 2.18 (Sierra 1.8.0) for
-deploys: Sepolia RPC nodes currently fail fee estimation for Sierra 1.10.0
-classes (Scarb 2.22) with JSON-RPC `-32603 Internal error`.
+Requires Scarb 2.22 and `snforge` 0.64 (the README figures were taken with 0.65, which reads about 0.6% higher). Deploys need
+Scarb 2.22 too: the network accepts only Sierra 1.10 classes and refuses others
+with JSON-RPC code 50, `Invalid contract class`.

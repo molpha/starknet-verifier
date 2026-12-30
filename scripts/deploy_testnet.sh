@@ -11,7 +11,7 @@
 # differ. Nothing else can be set later: the contract has no owner.
 #
 # Prerequisites:
-#   - scarb 2.18 (Sierra 1.8.0; Sepolia currently fails on Sierra 1.10.0)
+#   - scarb 2.22 (Sierra 1.10; the network refuses any other version)
 #   - starknet-foundry 0.64+ (sncast); tested with 0.65
 #   - node 18+
 #   - A funded Sepolia account imported into sncast
@@ -63,19 +63,19 @@ if ! command -v scarb >/dev/null 2>&1; then
   exit 1
 fi
 
-# Sepolia RPC nodes (spec 0.10.3) fail fee estimation for Sierra 1.10.0 classes
-# (Scarb 2.22) with JSON-RPC -32603 "Internal error"; Sierra 1.8.0 (Scarb 2.18)
-# declares fine. sncast builds with whichever scarb is first on PATH, so check
+# Starknet's sequencer takes one Sierra version, 1.10 (Scarb 2.22). It refuses a
+# declare with an older one as "Invalid contract class" (code 50), although the
+# fee estimate before it still succeeds. sncast builds with whichever scarb is first on PATH, so check
 # the Sierra version of that binary (an old ~/.local/bin install often wins).
 SCARB_VERSION_LINE="$(scarb --version | head -n1)"
 SIERRA_VERSION_LINE="$(scarb --version | grep -E '^sierra:' || true)"
-if [[ "$SIERRA_VERSION_LINE" != *"1.8.0"* ]]; then
-  echo "error: deploy needs Sierra 1.8.0 (Scarb 2.18); Sepolia fails on newer Sierra." >&2
+if [[ "$SIERRA_VERSION_LINE" != *"sierra: 1.10."* ]]; then
+  echo "error: deploy needs Sierra 1.10 (Scarb 2.22); the network refuses other versions." >&2
   echo "  found: $SCARB_VERSION_LINE" >&2
   echo "  $SIERRA_VERSION_LINE" >&2
   echo "  which scarb: $(command -v scarb)" >&2
-  echo "  Fix: asdf install scarb 2.18.0, then put it first on PATH, e.g." >&2
-  echo "    export PATH=\"\$HOME/.asdf/installs/scarb/2.18.0/bin:\$PATH\"" >&2
+  echo "  Fix: asdf install scarb 2.22.0, then put it first on PATH, e.g." >&2
+  echo "    export PATH=\"\$HOME/.asdf/installs/scarb/2.22.0/bin:\$PATH\"" >&2
   exit 1
 fi
 
